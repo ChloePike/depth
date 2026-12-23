@@ -414,6 +414,7 @@ pub fn risk_gauge(p: &Painter, c: egui::Pos2, r: f32, risk: f32) {
 /// uniMMR as a gauge position: liquidation at 1.05 is the far right, 10 and above the far left.
 pub fn mmr_risk(uni_mmr: f64) -> f32 { ((1.0 / uni_mmr.max(1e-9) - 0.1) / (1.0 / 1.05 - 0.1)).clamp(0.0, 1.0) as f32 }
 
+/// Linear blend of two colors (t = 0 gives `a`), for hover / selection fades.
 /// The app's theme as the `charting` crate's style (set once per frame, before the chart draws).
 pub fn chart_style() -> charting::style::Style {
     use charting::style::{Fonts, Palette, Style};
@@ -437,7 +438,6 @@ pub fn chart_style() -> charting::style::Style {
     }
 }
 
-/// Linear blend of two colors (t = 0 gives `a`), for hover / selection fades.
 pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;

@@ -46,7 +46,7 @@ async fn inst(inst: &str) -> Result<Inst> {
 }
 
 /// OK-ACCESS-TIMESTAMP: ISO 8601 UTC with milliseconds, e.g. 2020-12-08T09:08:57.715Z
-fn iso(ms: i64) -> String {
+pub(crate) fn iso(ms: i64) -> String {
     let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // civil-from-days (H. Hinnant)
@@ -83,7 +83,7 @@ pub(super) async fn okx(k: &Keys, post: Option<Value>, path: &str) -> Result<Val
     let ts = iso(crate::now_ms());
     let body = post.as_ref().map(|b| b.to_string()).unwrap_or_default();
     let method = if post.is_some() { "POST" } else { "GET" };
-    let mut req = if post.is_some() { ws::http().post(&url).header("Content-Type", "application/json").body(body.clone()) } else { ws::http().get(&url) };
+    let mut req = if post.is_some() { ws::trade_http().post(&url).header("Content-Type", "application/json").body(body.clone()) } else { ws::trade_http().get(&url) };
     if testnet() { req = req.header("x-simulated-trading", "1"); }
     let r = req.header("OK-ACCESS-KEY", &k.key).header("OK-ACCESS-SIGN", sign(&k.secret, &ts, method, path, &body))
         .header("OK-ACCESS-TIMESTAMP", &ts).header("OK-ACCESS-PASSPHRASE", k.extra.as_deref().unwrap_or_default()).send().await?;
@@ -307,7 +307,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
         // ponytail: subscribe is pipelined right behind login (ws::Spec sends all subs at once);
         // OKX may answer 60011 "Please log in" if the login is not processed yet, then we reconnect.
         // Upgrade: a ws.rs hook that sends follow-up messages after the login ack.
-        let spec = ws::Spec::new("okx account", ws_url()).login_first()
+        let spec = ws::Spec::new("okx account", ws_url()).account().login_first()
             .sub(login(&k, crate::now_ms() / 1000))
             .sub(json!({"op": "subscribe", "args": [{"channel": "positions", "instType": "SWAP"}, {"channel": "orders", "instType": "SWAP"}, {"channel": "account"}]}).to_string())
             .ping(std::time::Duration::from_secs(25), "ping");

@@ -1,6 +1,6 @@
 [package]
 name = "t1-ui"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ChloePike/depth"
@@ -8,6 +8,7 @@ repository = "https://github.com/ChloePike/depth"
 # The terminal: the eframe app (src/main.rs) with its egui interface (chart, book, panels).
 [dependencies]
 depth = { path = ".." }
+depth-proto = { path = "../proto" }
 # the chart crate (crates.io, ChloePike/charting, GPL-3.0-only)
 charting = "0.1"
 anyhow = "1.0.104"

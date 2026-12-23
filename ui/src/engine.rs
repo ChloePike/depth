@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::collections::VecDeque;
 use depth::trade::{self, Balance, Keys, Mode, OpenOrder, OrderReq, Position, Rules};
-use depth::{agg::Agg, ex, now_ms, Event, Exchange, History, Market, Msg, Sub};
+use depth::{agg::Agg, ex, now_ms, Event, Exchange, History, Market, Msg, Sub, Tx};
 use depth::hunter::{Op, Row, Scan, Src};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use depth::relay::ServerTicker;
+use tokio::sync::mpsc::unbounded_channel;
 
 pub const HISTORY_MINUTES: usize = 1000;
 const HISTORY_MARKETS: [Market; 2] = [Market::Spot, Market::Perp];
@@ -750,6 +751,8 @@ pub struct Stats {
     pub lat_samples: HashMap<Exchange, VecDeque<f64>>,
     /// resident memory of this process, MB (sampled every 5s)
     pub rss_mb: Option<u64>,
+    /// messages a full queue dropped since start (`depth::drops_total`)
+    pub dropped: u64,
 }
 
 pub struct Engine {
@@ -757,11 +760,19 @@ pub struct Engine {
     pub stats: Arc<Mutex<Stats>>,
     pub base: String,
     rt: Option<tokio::runtime::Runtime>,
-    tx: Option<UnboundedSender<Msg>>,
+    tx: Option<Tx>,
     started: Vec<Market>,
     tfs: Vec<u32>,
     /// live connector tasks per venue, so one venue can be switched off or on alone
     venue_tasks: HashMap<Exchange, Vec<tokio::task::JoinHandle<()>>>,
+    /// relay mode's connection (state Off in direct mode); A26: kept across base switches
+    pub relay: Arc<Mutex<depth::relay::Status>>,
+    /// A26: relay mode's sessions on their own runtime, so a base switch re-points them (the watch) instead of
+    /// reconnecting; keyed by the (server, venues) they were started for
+    relay_rt: Option<tokio::runtime::Runtime>,
+    relay_target: Option<((depth::relay::Config, Vec<Exchange>), tokio::sync::watch::Sender<depth::relay::Target>)>,
+    /// Auto mode: each venue's source and why (`depth::source::Router::states`, once a second)
+    pub sources: Arc<Mutex<Vec<depth::source::State>>>,
     /// symbol universe for the picker, by 24h quote volume (kept across base switches)
     pub tickers: Arc<Mutex<Vec<Ticker>>>,
     /// (venue, "BTCUSDT") -> funding, for every listed perp (positions in symbols not on screen)
@@ -781,8 +792,10 @@ pub struct Engine {
     /// so they run only once someone looks)
     pub wants_l3: std::sync::atomic::AtomicBool,
     l3_started: bool,
-    /// Hyperliquid's L3 feed in use (public l2Book, or Flowscan when `l3_flowscan`)
-    hl_l3: Option<(bool, tokio::task::JoinHandle<()>)>,
+    /// Hyperliquid's L3 feed in use (public l2Book, or Flowscan when `l3_flowscan`), on `l3_rt`: it outlives base
+    /// switches and swaps its subscription on the open socket when its target (base, this engine's Tx) changes
+    hl_l3: Option<(bool, tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<(String, Tx)>)>,
+    l3_rt: Option<tokio::runtime::Runtime>,
     pub l3_flowscan: bool,
     /// venues switched off in the status bar: never connected (applied on `start`)
     pub off: std::collections::HashSet<Exchange>,
@@ -804,6 +817,9 @@ pub struct Engine {
     older_done: Arc<Mutex<std::collections::HashSet<(Exchange, Market, u32, i64)>>>,
     /// the Keychain's keys; `Account::keys` holds the active set (`active`)
     pub real_keys: HashMap<Exchange, Keys>,
+    /// A41: the Keychain's withdrawal keys (`trade::Role::Withdraw`), read off the UI thread at start (one `security`
+    /// call per item)
+    pub wd_keys: Arc<Mutex<HashMap<Exchange, Keys>>>,
     /// the Hunter scanner: its output for the page, its samples, its own runtime while on (Settings >
     /// General), and the picker's own Binance mini-ticker stream while it is off
     pub hunt: Arc<Mutex<Hunt>>,
@@ -812,15 +828,20 @@ pub struct Engine {
     mini: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// The market data of a chart cell showing another symbol than the active one (`Engine::cell_feed`), one market
-/// (spot or perp), on its own runtime: dropping it closes every connection. Binance's trades (and mark or best
-/// bid / ask) only (`binance::spawn_trades`) with its REST history: no book, so no heatmap, walls or other venues.
-/// Scroll-back pages through the engine's own code (`older_pages`).
+/// The market data of a chart cell showing another symbol than the active one (`Engine::cell_feed`), one
+/// market (spot or perp), on its own runtime: dropping it closes every connection. Relay mode (Relay or Auto with a
+/// server): one relay session for every venue's market and the history the main base gets (`cached_history`), so the
+/// cell has the aggregate, heatmap and walls. Direct: Binance's trades (and mark or best bid / ask) only
+/// (`binance::spawn_trades`) with its REST history: no book, so no heatmap, walls or other venues. Scroll-back pages
+/// through the engine's own code (`older_pages`).
 pub struct CellFeed {
     pub base: String,
     pub market: Market,
     pub agg: Arc<Mutex<Agg>>,
-    venues: Vec<Exchange>,
+    pub relay: bool,
+    /// relay mode without a credential in the Keychain fell back to the direct feed
+    pub direct: Arc<std::sync::atomic::AtomicBool>,
+    pub venues: Vec<Exchange>,
     stats: Arc<Mutex<Stats>>,
     tfs: Vec<u32>,
     older_done: Arc<Mutex<std::collections::HashSet<(Exchange, Market, u32, i64)>>>,
@@ -829,17 +850,24 @@ pub struct CellFeed {
 
 impl Drop for CellFeed { fn drop(&mut self) { if let Some(rt) = self.rt.take() { rt.shutdown_background() } } }
 
+/// Whether a cell feed started now goes through the relay (the engine's own rule: Relay or Auto with a server set).
+pub fn cell_relay() -> bool { depth::source::mode() != depth::source::Mode::Direct && depth::relay::config().is_some() }
+
 impl CellFeed {
-    /// What the cell says about its data; `a` is this feed's `agg`, locked by the caller. A market whose history has
-    /// loaded and that has no bar at all is not listed on Binance.
-    pub fn caption(&self, a: &Agg) -> &'static str {
+    /// What the cell says about its data (None: the full aggregate); `a` is this feed's `agg`, locked by the caller.
+    /// A market whose history has loaded and that has no bar at all is not listed (on Binance, in direct mode).
+    pub fn caption(&self, a: &Agg) -> Option<&'static str> {
+        let direct = !self.relay || self.direct.load(std::sync::atomic::Ordering::Relaxed);
         let empty = self.stats.lock().unwrap().hist_pending == 0 && a.series.get(&(None, self.market)).is_none_or(|s| s.bars.is_empty());
-        match (empty, self.market) {
-            (true, Market::Spot) => "No Binance spot market (direct mode)",
-            (true, _) => "No Binance perp market (direct mode)",
-            (false, Market::Spot) => "Binance spot only (direct mode)",
-            (false, _) => "Binance perp only (direct mode)",
-        }
+        Some(match (direct, empty, self.market) {
+            (false, false, _) => return None,
+            (false, true, Market::Spot) => "No spot market",
+            (false, true, _) => "No perp market",
+            (true, true, Market::Spot) => "No Binance spot market (direct mode)",
+            (true, true, _) => "No Binance perp market (direct mode)",
+            (true, false, Market::Spot) => "Binance spot only (direct mode)",
+            (true, false, _) => "Binance perp only (direct mode)",
+        })
     }
 
     /// Scroll-back for this cell, the engine's way (`Engine::ensure_older`).
@@ -859,7 +887,7 @@ impl CellFeed {
         for &e in &self.venues {
             let (agg, stats, ctx, sub, m) = (self.agg.clone(), self.stats.clone(), ctx.clone(), Sub { market: self.market, base: self.base.clone(), quote: "USDT".into() }, self.market);
             rt.spawn(async move {
-                let h = cached_history(e, &sub, tf, &stats).await;
+                let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), true).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history_tf(e, m, tf, &h);
                 let mut s = stats.lock().unwrap();
@@ -898,16 +926,22 @@ fn active_keys(demo: bool, real: &HashMap<Exchange, Keys>, ex: Exchange) -> Opti
 impl Engine {
     pub fn new() -> Self {
         let real_keys: HashMap<Exchange, Keys> = trade::KEY_VENUES.into_iter().filter_map(|ex| Some((ex, trade::keychain(ex)?))).collect();
-        Engine { agg: Default::default(), stats: Default::default(), base: String::new(), rt: None, tx: None, started: vec![], tfs: vec![], venue_tasks: HashMap::new(), tickers: Default::default(), funding: Default::default(), fng: Default::default(), poly: Default::default(), wants_poly: Default::default(), signals: Default::default(), account: {
+        let wd_keys: Arc<Mutex<HashMap<Exchange, Keys>>> = Arc::default();
+        { let w = wd_keys.clone(); std::thread::spawn(move || {
+            let got: HashMap<Exchange, Keys> = trade::WITHDRAW_VENUES.into_iter().filter_map(|ex| Some((ex, trade::keychain_as(ex, trade::Role::Withdraw)?))).collect();
+            w.lock().unwrap().extend(got);
+        }); }
+        Engine { agg: Default::default(), stats: Default::default(), base: String::new(), rt: None, tx: None, started: vec![], tfs: vec![], venue_tasks: HashMap::new(), relay: Default::default(), relay_rt: None, relay_target: None, sources: Default::default(), tickers: Default::default(), funding: Default::default(), fng: Default::default(), poly: Default::default(), wants_poly: Default::default(), signals: Default::default(), account: {
             let mut a = Account::default();
             a.keys = trade::KEY_VENUES.into_iter().filter_map(|ex| Some((ex, active_keys(depth::demo::on(), &real_keys, ex)?))).collect();
             Arc::new(Mutex::new(a))
-        }, wants_options: Default::default(), wants_l3: Default::default(), l3_started: false, hl_l3: None, l3_flowscan: false, off: Default::default(), acct_rt: None, acct_tx: None, streams: HashMap::new(), key_tests: Default::default(), watch_rt: None, watching: HashMap::new(), watched: Default::default(), borrow: Default::default(), older_done: Default::default(), real_keys,
+        }, wants_options: Default::default(), wants_l3: Default::default(), l3_started: false, hl_l3: None, l3_rt: None, l3_flowscan: false, off: Default::default(), acct_rt: None, acct_tx: None, streams: HashMap::new(), key_tests: Default::default(), watch_rt: None, watching: HashMap::new(), watched: Default::default(), borrow: Default::default(), older_done: Default::default(), real_keys, wd_keys,
             hunt: Default::default(), scan: Default::default(), hunter_rt: None, mini: None }
     }
 
     /// (Re)subscribe everything for `base`: spot + perp live and history, USDT/USD, heatmap sampling.
     pub fn start(&mut self, base: &str, ctx: &eframe::egui::Context) {
+        depth::server_hist::warm_up();
         if let Some(rt) = self.rt.take() { rt.shutdown_background(); }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
         self.base = base.to_uppercase();
@@ -921,13 +955,14 @@ impl Engine {
         self.tfs = vec![];
         self.older_done.lock().unwrap().clear();
         self.venue_tasks.clear();
+        self.sources = Default::default();
         self.l3_started = false;
-        self.hl_l3 = None;
         let _guard = rt.enter();
 
         // pump: apply messages in batches under one lock
-        let (tx, mut rx) = unbounded_channel::<Msg>();
-        let (agg, stats) = (self.agg.clone(), self.stats.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
+        self.signals = Arc::new(Mutex::new(Default::default()));
+        let (agg, stats, feed) = (self.agg.clone(), self.stats.clone(), self.signals.clone());
         let diag = std::env::var("T1_DIAG").is_ok();
         // the open interest of this base is recorded (5-minute buckets, written every 30 s off this task)
         let oi_sym = depth::db::oi_symbol(&self.sub(Market::Perp));
@@ -942,6 +977,12 @@ impl Engine {
                     for m in &buf {
                         // margin streams duplicate spot books; only their borrow rates are new
                         if m.market == Market::Margin && !matches!(m.ev, Event::BorrowRate { .. }) { continue; }
+                        // relay mode (A16): a signal the server's fitted rules fired for this base, into the same feed; every
+                        // relay session (one per venue) repeats it, and a 1 ms cooldown drops the copies (same kind and ts)
+                        if let Event::Signal { kind, severity, dir, title, detail } = &m.ev {
+                            feed.lock().unwrap().offer(depth::quant::Signal { ts: m.ts, kind: depth::quant::intern(kind), severity: *severity, dir: *dir, title: title.clone(), detail: detail.clone() }, 1);
+                            continue;
+                        }
                         a.on(m);
                         if let (Market::Perp, Event::OpenInterest { oi, oi_usd }) = (m.market, &m.ev) {
                             rec.note(m.ex, m.recv, *oi, oi_usd.or_else(|| Some(a.venues.get(&(m.ex, m.market))?.price()? * oi)));
@@ -959,20 +1000,23 @@ impl Engine {
                 let mut s = stats.lock().unwrap();
                 s.total += buf.len() as u64;
                 s.backlog = rx.len();
+                s.dropped = depth::drops_total();
                 if diag && now - last_diag >= 5_000 {
                     eprintln!("[diag] total {} backlog {}", s.total, s.backlog);
                     for ((e, mk, k), (sum, n)) in &lag_detail { if *n > 0 && sum / *n as f64 > 1000.0 { eprintln!("[lag] {e:?} {mk:?} {k} avg {:.0}ms over {n}", sum / *n as f64); } }
                     lag_detail.clear();
                     last_diag = now;
                 }
-                for m in &buf {
+                for m in buf.iter().filter(|m| !m.ev.per_base()) {
                     let e = s.venue.entry((m.ex, m.market)).or_default();
                     e.0 += 1;
                     e.1 = now;
                     if diag && m.ts != m.recv { let d = lag_detail.entry((m.ex, m.market, m.ev.kind())).or_default(); d.0 += (m.recv - m.ts) as f64; d.1 += 1; }
                     if matches!(m.ev, Event::Trade { .. } | Event::Bbo { .. }) && m.ts != m.recv && m.market != Market::Option {
                         let q = s.lat_samples.entry(m.ex).or_default();
-                        q.push_back((m.recv - m.ts).max(0) as f64);
+                        // venue ts -> handled here, not -> m.recv: a relayed message's recv is the server's, which would hide
+                        // the server -> this machine leg
+                        q.push_back((now - m.ts).max(0) as f64);
                         if q.len() > 200 { q.pop_front(); }
                     }
                 }
@@ -989,9 +1033,12 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(ex, &sub, 1, &stats).await;
+                    let h = cached_history(ex, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history(ex, market, &h);
+                    // today's recorded flow that arrived after the history stopped waiting but before these bars were
+                    // seeded found no bars to fill (the OFI pane stayed empty from midnight); fill them now
+                    if let Some(h) = depth::server_hist::today_now(&sub.base).and_then(|t| t.venues.get(&(ex, market)).cloned()) { a.fold_flow(ex, market, &h); a.fold_today(ex, market, &h); }
                     let mut s = stats.lock().unwrap();
                     s.hist_pending -= 1;
                     if s.hist_pending == 0 { a.finish_history(); }
@@ -1000,10 +1047,66 @@ impl Engine {
             }
         }
 
-        for market in HISTORY_MARKETS { self.spawn_market(market, &tx); }
+        // a server's history (the user's own or the public endpoint; A15 / A16): its base-days behind the Iv / Skew panes
+        // and the signal feed
+        if depth::server_hist::on() {
+            let (agg, feed, base, ctx) = (self.agg.clone(), self.signals.clone(), self.base.clone(), ctx.clone());
+            rt.spawn(async move {
+                // the heatmap minutes since 45 min ago straight from the relay's store: the last minutes before this start
+                // are in no today file yet (refetched below as the server rebuilds them); each minute is added once
+                {
+                    let (agg, base, ctx) = (agg.clone(), base.clone(), ctx.clone());
+                    tokio::spawn(async move {
+                        let (Some(cfg), Some(cred)) = (depth::relay::config(), depth::relay::credential()) else { return };
+                        match depth::relay::replay_heat(&cfg, &cred, &base, &[Market::Spot, Market::Perp], &[], now_ms() - 45 * 60_000).await {
+                            Ok(ms) => {
+                                let mut a = agg.lock().unwrap();
+                                for m in &ms { a.on(m); }
+                                drop(a);
+                                depth::sys::append_log("history.log", &format!("{} {base} heat replay: {} minutes\n", now_ms(), ms.len()));
+                                ctx.request_repaint();
+                            }
+                            Err(e) => depth::sys::append_log("history.log", &format!("{} {base} heat replay: {e:#}\n", now_ms())),
+                        }
+                    });
+                }
+                // today's recorded series so far (A32 / A33), whenever they arrive: never in a chart's way. Fetched again
+                // every 5 minutes for half an hour: the server rebuilds today's files every few minutes, so the minutes
+                // between its last build and this start (no file yet, no live sample either: a hole in the heatmap and
+                // footprint, 2026-11-11) arrive with a later copy; `add_recorded` adds each minute once.
+                {
+                    let (agg, base, ctx) = (agg.clone(), base.clone(), ctx.clone());
+                    // the public endpoint's copy is every venue's files (up to 17 MB): one more, late enough to cover the start
+                    let (rounds, gap) = if depth::relay::config().is_some() { (7, 300) } else { (2, 1200) };
+                    tokio::spawn(async move {
+                        for round in 0..rounds {
+                            if round > 0 { tokio::time::sleep(Duration::from_secs(gap)).await; }
+                            let Some(t) = depth::server_hist::today(&base).await else { continue };
+                            let mut a = agg.lock().unwrap();
+                            let mut changed = false;
+                            for ((ex, m), h) in &t.venues { a.add_recorded(*ex, *m, h); changed |= a.fold_today(*ex, *m, h); }
+                            if changed { a.finish_history(); }
+                            drop(a);
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+                let Some(r) = depth::server_hist::base(&base).await else { return };
+                agg.lock().unwrap().add_opt_hist(r.opt.iter().copied());
+                let mut f = feed.lock().unwrap();
+                for s in r.signals() { f.offer(s, 1); }
+                ctx.request_repaint();
+            });
+        }
+
+        match (depth::source::mode(), depth::relay::config()) {
+            (depth::source::Mode::Relay, Some(cfg)) => self.spawn_relay(cfg, &tx, ctx),
+            (depth::source::Mode::Auto, Some(cfg)) => { self.drop_relay(); self.spawn_auto(cfg, &tx) }
+            _ => { self.drop_relay(); for market in HISTORY_MARKETS { self.spawn_market(market, &tx); } }
+        }
 
         // USDT/USD for cross-venue USD views, from Kraken and Coinbase books
-        let (fx_tx, mut fx_rx) = unbounded_channel::<Msg>();
+        let (fx_tx, mut fx_rx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
         // the venues switched on only: with both off USDT counts as 1 USD
         for e in [Exchange::Kraken, Exchange::Coinbase].into_iter().filter(|e| !self.off.contains(e)) {
             ex::spawn(e, &Sub { market: Market::Spot, base: "USDT".into(), quote: "USD".into() }, fx_tx.clone());
@@ -1035,7 +1138,6 @@ impl Engine {
         });
 
         // signals: one detection pass every 5 s over complete 1m bars of the aggregated series
-        self.signals = Arc::new(Mutex::new(Default::default()));
         let (agg_s, feed, base_s) = (self.agg.clone(), self.signals.clone(), self.base.clone());
         rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -1087,20 +1189,23 @@ impl Engine {
 
         let tickers = self.tickers.clone();
         let funding = self.funding.clone();
+        let relay = self.relay.clone();
         // the last list from disk first (the picker is usable at once), then refreshed every minute
         let cache = depth::sys::cache_dir().map(|d| d.join("tickers.json"));
         if let Some(t) = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Vec<Ticker>>(&b).ok()) {
             let mut g = self.tickers.lock().unwrap();
             if g.is_empty() { *g = t; }
         }
-        // ponytail: the venues switched off when the engine started; a toggle reaches the list at the next engine start
-        // (base switch)
+        // ponytail: the venues switched off when the engine started; a toggle in direct mode reaches the list at the next
+        // engine start (base switch)
         let off = self.off.clone();
         rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                let (t, f) = all_tickers(&off).await;
+                // P3 too: a once-a-minute snapshot, never ahead of a chart; A29: the core server's rows for its venues
+                let server = relay.lock().unwrap().tickers.clone();
+                let (t, f) = depth::ws::with_prio(depth::ws::Prio::P3, all_tickers(&server, &off)).await;
                 if !t.is_empty() {
                     if let (Some(p), Ok(j)) = (&cache, serde_json::to_vec(&t)) { let _ = std::fs::write(p, j); }
                     *tickers.lock().unwrap() = t;
@@ -1149,9 +1254,21 @@ impl Engine {
             loop { tick.tick().await; agg.lock().unwrap().sample_heatmap(now_ms()); }
         });
 
+        // the running L3 feed follows the new base on its socket (none for a base Hyperliquid does not list)
+        if self.hl_l3.is_some() {
+            if depth::ex::venue_sub(Exchange::Hyperliquid, &self.sub(Market::Perp)).is_some() { self.l3_target(&tx) } else { self.stop_hl_l3() }
+        }
         self.tx = Some(tx);
         self.rt = Some(rt);
     }
+
+    fn l3_target(&self, tx: &Tx) {
+        let Some((_, _, w)) = &self.hl_l3 else { return };
+        let base = self.base.clone();
+        w.send_if_modified(|t| if t.0 != base || !t.1.same_channel(tx) { *t = (base, tx.clone()); true } else { false });
+    }
+
+    fn stop_hl_l3(&mut self) { if let Some((_, h, _)) = self.hl_l3.take() { h.abort(); } }
 
     /// Keeps a live price for each base in `bases` (alerts on symbols not on screen): the first
     /// enabled of Binance / Bybit / OKX spot, trades only. Spot, because perp connectors also poll
@@ -1170,7 +1287,7 @@ impl Engine {
         for b in &new {
             let rt = self.watch_rt.get_or_insert_with(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("watch runtime"));
             let _g = rt.enter();
-            let (tx, mut rx) = unbounded_channel::<Msg>();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
             let mut hs = ex::spawn(ex, &Sub { market: Market::Spot, base: b.clone(), quote: "USDT".into() }, tx);
             let (px, base) = (self.watched.clone(), b.clone());
             hs.push(rt.spawn(async move {
@@ -1201,7 +1318,7 @@ impl Engine {
         }
         if let Some(m) = self.mini.take() { m.abort(); }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("hunter").enable_all().build().expect("hunter runtime");
-        spawn_hunter(&rt, &self.off, self.scan.clone(), self.hunt.clone(), self.tickers.clone(), self.funding.clone(), ctx.clone());
+        spawn_hunter(&rt, &self.off, self.scan.clone(), self.hunt.clone(), self.tickers.clone(), self.funding.clone(), self.relay.clone(), ctx.clone());
         self.hunter_rt = Some(rt);
     }
 
@@ -1342,7 +1459,7 @@ impl Engine {
 
     fn sub(&self, market: Market) -> Sub { Sub { market, base: self.base.clone(), quote: "USDT".into() } }
 
-    fn spawn_market(&mut self, market: Market, tx: &UnboundedSender<Msg>) {
+    fn spawn_market(&mut self, market: Market, tx: &Tx) {
         if self.started.contains(&market) { return; }
         self.started.push(market);
         for e in self.venues() {
@@ -1352,11 +1469,114 @@ impl Engine {
         if market == Market::Margin { self.spawn_borrow(tx); }
     }
 
+    /// Relay mode: one session per venue streams spot + perp of the enabled venues the server has; the ones it lacks,
+    /// and every one after a failure, run direct on this engine (the status bar says which). A26: the sessions live on
+    /// their own runtime and outlive `start`: a base switch under the same server and venues sends them the new
+    /// `Target` (base, this engine's Tx and runtime) and they resubscribe on their sockets; a settings change or a
+    /// venue toggle starts them afresh. Margin / Option / L3 stay direct (`spawn_market`, `ensure_l3`).
+    /// ponytail: no reconnect after a drop mid-session, direct takes over; `ws::run`'s backoff when that annoys
+    fn spawn_relay(&mut self, cfg: depth::relay::Config, tx: &Tx, ctx: &eframe::egui::Context) {
+        self.started.extend(HISTORY_MARKETS);
+        let target = depth::relay::Target { base: self.base.clone(), from_ms: None, tx: tx.clone(), rt: tokio::runtime::Handle::current() };
+        let key = (cfg.clone(), self.venues());
+        if let Some((k, w)) = &self.relay_target && *k == key && w.send(target.clone()).is_ok() { return; }
+        self.drop_relay();
+        let (w, rx) = tokio::sync::watch::channel(target);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("relay").enable_all().build().expect("relay runtime");
+        let (venues, status, ctx) = (self.venues(), self.relay.clone(), ctx.clone());
+        rt.spawn(async move {
+            // what the relay does not deliver for a target runs direct, on that target's engine
+            let direct = |t: &depth::relay::Target, which: &[(Exchange, Market)]| -> depth::relay::Direct {
+                let _g = t.rt.enter();
+                which.iter().flat_map(|&(e, m)| ex::spawn(e, &Sub { market: m, base: t.base.clone(), quote: "USDT".into() }, t.tx.clone())
+                    .into_iter().map(move |h| (e, m, h))).collect()
+            };
+            let all: Vec<(Exchange, Market)> = venues.iter().flat_map(|e| HISTORY_MARKETS.map(|m| (*e, m))).collect();
+            let r = match tokio::task::spawn_blocking(depth::relay::credential).await.ok().flatten() {
+                None => { direct(&*rx.borrow(), &all); Err(anyhow::anyhow!("no relay credential in the Keychain")) }
+                Some(cred) => depth::relay::run(&cfg, &cred, &HISTORY_MARKETS, &venues, 0, rx, &status, direct).await,
+            };
+            if let Err(e) = r {
+                eprintln!("[relay] {e:#}; direct mode");
+                let mut st = status.lock().unwrap();
+                (st.state, st.error) = (depth::relay::State::Failed, Some(format!("{e:#}")));
+            }
+            ctx.request_repaint();
+        });
+        self.relay_rt = Some(rt);
+        self.relay_target = Some((key, w));
+    }
+
+    /// A26: the relay sessions end (their runtime goes with them) and the status reads Off.
+    fn drop_relay(&mut self) {
+        self.relay_target = None;
+        if let Some(rt) = self.relay_rt.take() { rt.shutdown_background(); }
+        // reset in place: the picker's and the scanner's tasks hold this Arc across relay restarts (A29)
+        *self.relay.lock().unwrap() = Default::default();
+    }
+
+    /// Auto (`depth::source`): spot + perp of every venue stream direct into the router; a venue it moves to the relay
+    /// gets its own relay session (replay from its last direct event), stopped when it moves back. The router alone
+    /// feeds `tx`, one source per venue. Margin / Option / L3 stay direct; trading never goes through here.
+    /// ponytail: one router task for every venue (a few thousand messages a second); per-venue tasks when it shows up in a profile
+    fn spawn_auto(&mut self, cfg: depth::relay::Config, tx: &Tx) {
+        use depth::source::{Action, Router};
+        let (dtx, mut drx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
+        for market in HISTORY_MARKETS { self.spawn_market(market, &dtx); }
+        let (venues, base, tx, sources, relay) = (self.venues(), self.base.clone(), tx.clone(), self.sources.clone(), self.relay.clone());
+        tokio::spawn(async move {
+            let cred = tokio::task::spawn_blocking(depth::relay::credential).await.ok().flatten().map(Arc::new);
+            if cred.is_none() { relay.lock().unwrap().error = Some("no relay credential in the Keychain: every venue stays direct".into()) }
+            let (rtx, mut rrx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
+            let mut router = Router::new(&venues, now_ms(), Default::default());
+            let mut sessions: HashMap<Exchange, (tokio::task::JoinHandle<()>, Arc<Mutex<depth::relay::Status>>)> = HashMap::new();
+            let (mut buf, mut out) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    n = drx.recv_many(&mut buf, 4096) => {
+                        if n == 0 { break }
+                        let now = now_ms();
+                        for m in buf.drain(..) { router.direct(m, now, &mut out) }
+                    }
+                    Some(m) = rrx.recv() => router.relay(m, &mut out),
+                    _ = tick.tick() => {
+                        // live and never restarted: a restarted session missed what happened meanwhile, so direct takes over
+                        let up = |e: Exchange| sessions.get(&e).is_some_and(|(h, st)| {
+                            let st = st.lock().unwrap();
+                            !h.is_finished() && st.state == depth::relay::State::Live && st.error.is_none()
+                        });
+                        let now = now_ms();
+                        for a in router.tick(now, up, &depth::source::geo_refused(now - 60_000), &mut out) {
+                            match a {
+                                Action::Start { ex, from_ms } => if let Some(c) = cred.clone() {
+                                    let (cfg, st) = (cfg.clone(), Arc::new(Mutex::new(depth::relay::Status::default())));
+                                    // this engine's session alone: a base switch restarts the engine and it with it
+                                    let (sw, rx_t) = tokio::sync::watch::channel(depth::relay::Target { base: base.clone(), from_ms: Some(from_ms), tx: rtx.clone(), rt: tokio::runtime::Handle::current() });
+                                    let st2 = st.clone();
+                                    let h = tokio::spawn(async move {
+                                        let _sw = sw;
+                                        let r = depth::relay::run(&cfg, &c, &HISTORY_MARKETS, &[ex], 1, rx_t, &st2, |_, _| vec![]).await;
+                                        if let Err(e) = r { eprintln!("[source] {ex:?} relay: {e:#}") }
+                                    });
+                                    sessions.insert(ex, (h, st));
+                                },
+                                Action::Stop(ex) => if let Some((h, _)) = sessions.remove(&ex) { h.abort() },
+                            }
+                        }
+                        *sources.lock().unwrap() = router.states();
+                    }
+                }
+                for m in out.drain(..) { if tx.send(m).await.is_err() { return } }
+            }
+        });
+    }
+
     /// Binance cross-margin borrow APR of the base and USDT at the user's own VIP tier (the public
     /// margin data has none). Runs when Margin starts (first use, base change, Binance switched on):
     /// the cache outlives base switches, so the sapi call (weight 1 per coin) only goes out for a
     /// rate older than an hour, and the cached one is replayed into the fresh Agg. No timer.
-    fn spawn_borrow(&self, tx: &UnboundedSender<Msg>) {
+    fn spawn_borrow(&self, tx: &Tx) {
         let Some(k) = self.account.lock().unwrap().keys.get(&Exchange::Binance).cloned() else { return };
         if self.off.contains(&Exchange::Binance) { return; }
         let (cache, tx, base) = (self.borrow.clone(), tx.clone(), self.base.clone());
@@ -1373,7 +1593,7 @@ impl Engine {
             let rows: Vec<(String, f64)> = { let c = cache.lock().unwrap(); assets.iter().filter_map(|a| c.get(*a).map(|(apr, _)| (a.to_string(), *apr))).collect() };
             let now = now_ms();
             for (asset, apr) in rows {
-                let _ = tx.send(Msg { ex: Exchange::Binance, market: Market::Margin, symbol: format!("{base}USDT").into(), ts: now, recv: now, ev: Event::BorrowRate { asset, apr } });
+                let _ = tx.try_send(Msg { ex: Exchange::Binance, market: Market::Margin, symbol: format!("{base}USDT").into(), ts: now, recv: now, ev: Event::BorrowRate { asset, apr }, by: None });
             }
         });
     }
@@ -1393,29 +1613,41 @@ impl Engine {
         }
         // Hyperliquid inferred: Flowscan's fast book when chosen in Settings, else the public l2Book;
         // a changed choice replaces the running feed
-        if self.hl_l3.as_ref().is_some_and(|(f, _)| *f != self.l3_flowscan) { if let Some((_, h)) = self.hl_l3.take() { h.abort(); } }
-        if let (true, false, Some(s)) = (self.hl_l3.is_none(), self.off.contains(&Exchange::Hyperliquid), depth::ex::venue_sub(Exchange::Hyperliquid, &sub)) {
-            let h = if self.l3_flowscan { depth::ex::hyperliquid::spawn_l3_flowscan(&s, tx) } else { depth::ex::hyperliquid::spawn_l3(&s, tx) };
-            self.hl_l3 = Some((self.l3_flowscan, h));
+        if self.hl_l3.as_ref().is_some_and(|(f, ..)| *f != self.l3_flowscan) { self.stop_hl_l3() }
+        if self.hl_l3.is_some() { self.l3_target(&tx); return }
+        if let (false, Some(_)) = (self.off.contains(&Exchange::Hyperliquid), depth::ex::venue_sub(Exchange::Hyperliquid, &sub)) {
+            let l3 = self.l3_rt.get_or_insert_with(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("l3").enable_all().build().expect("l3 runtime"));
+            let _g = l3.enter();
+            let (w, rx) = tokio::sync::watch::channel((self.base.clone(), tx));
+            let h = if self.l3_flowscan { depth::ex::hyperliquid::spawn_l3_flowscan(rx) } else { depth::ex::hyperliquid::spawn_l3(rx) };
+            self.hl_l3 = Some((self.l3_flowscan, h, w));
         }
     }
 
     /// Switch one venue off (its connections close, its data leaves the cross-venue views) or on
     /// (it connects and loads its own history); every other venue keeps its connections.
-    pub fn set_venue(&mut self, e: Exchange, on: bool, ctx: &eframe::egui::Context) {
-        if on == !self.off.contains(&e) { return; }
+    /// True = the caller restarts the engine: in relay mode the server's one request names the venues.
+    /// ponytail: a whole restart per toggle in relay mode (history from the cache, the relay re-requested); a second
+    /// request for just that venue when toggling gets frequent
+    pub fn set_venue(&mut self, e: Exchange, on: bool, ctx: &eframe::egui::Context) -> bool {
+        if on == !self.off.contains(&e) { return false; }
+        if depth::relay::config().is_some() {
+            if on { self.off.remove(&e); } else { self.off.insert(e); }
+            self.restart_hunter(ctx);
+            return true;
+        }
         if !on {
             self.off.insert(e);
             self.restart_hunter(ctx);
             for h in self.venue_tasks.remove(&e).unwrap_or_default() { h.abort(); }
             self.agg.lock().unwrap().drop_venue(e);
             if e == Exchange::Lighter { self.l3_started = false; }
-            if e == Exchange::Hyperliquid { if let Some((_, h)) = self.hl_l3.take() { h.abort(); } }
-            return;
+            if e == Exchange::Hyperliquid { self.stop_hl_l3() }
+            return false;
         }
         self.off.remove(&e);
         self.restart_hunter(ctx);
-        let (Some(rt), Some(tx)) = (self.rt.as_ref(), self.tx.clone()) else { return };
+        let (Some(rt), Some(tx)) = (self.rt.as_ref(), self.tx.clone()) else { return false };
         let _guard = rt.enter();
         {
             let mut a = self.agg.lock().unwrap();
@@ -1424,7 +1656,7 @@ impl Engine {
         for market in HISTORY_MARKETS {
             let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
             rt.spawn(async move {
-                let h = cached_history(e, &sub, 1, &stats).await;
+                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), false).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history(e, market, &h);
                 a.finish_history();
@@ -1435,7 +1667,7 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(e, &sub, tf, &stats).await;
+                    let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history_tf(e, market, tf, &h);
                     a.finish_history_tf(tf);
@@ -1448,6 +1680,7 @@ impl Engine {
             self.venue_tasks.entry(e).or_default().extend(hs);
         }
         if e == Exchange::Binance && self.started.contains(&Market::Margin) { self.spawn_borrow(&tx); }
+        false
     }
 
     /// Fetch native `tf`-minute history for every venue the first time a timeframe is shown.
@@ -1460,7 +1693,7 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(ex, &sub, tf, &stats).await;
+                    let h = cached_history(ex, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history_tf(ex, market, tf, &h);
                     let mut s = stats.lock().unwrap();
@@ -1488,18 +1721,20 @@ impl Engine {
 
     /// The feed of a chart cell that shows another symbol than the active one, in `market` (see `CellFeed`).
     pub fn cell_feed(&self, base: &str, market: Market, ctx: &eframe::egui::Context) -> CellFeed {
-        let venues = vec![Exchange::Binance];
+        let relay = cell_relay();
+        let venues = if relay { self.venues() } else { vec![Exchange::Binance] };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("cell").enable_all().build().expect("cell runtime");
         let base = base.to_uppercase();
-        let mut f = CellFeed { base: base.clone(), market, agg: Default::default(), venues, stats: Default::default(), tfs: vec![], older_done: Default::default(), rt: None };
+        let mut f = CellFeed { base: base.clone(), market, agg: Default::default(), relay, direct: Default::default(), venues, stats: Default::default(), tfs: vec![], older_done: Default::default(), rt: None };
         let sub = Sub { market, base: base.clone(), quote: "USDT".into() };
-        let (tx, mut rx) = unbounded_channel::<Msg>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(depth::TX_CAP);
         let agg = f.agg.clone();
         rt.spawn(async move {
             let mut buf = Vec::with_capacity(4096);
             while rx.recv_many(&mut buf, 4096).await > 0 {
                 let mut a = agg.lock().unwrap();
-                for m in buf.drain(..) { a.on(&m) }
+                // the server's signals belong to the active base's feed
+                for m in buf.drain(..) { if !matches!(m.ev, Event::Signal { .. }) { a.on(&m) } }
             }
         });
         f.stats.lock().unwrap().hist_pending = f.venues.len();
@@ -1507,7 +1742,7 @@ impl Engine {
         for &e in &f.venues {
             let (agg, stats, ctx, sub) = (f.agg.clone(), f.stats.clone(), ctx.clone(), sub.clone());
             rt.spawn(async move {
-                let h = cached_history(e, &sub, 1, &stats).await;
+                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), true).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history(e, market, &h);
                 let mut s = stats.lock().unwrap();
@@ -1516,9 +1751,27 @@ impl Engine {
                 ctx.request_repaint();
             });
         }
-        {
-            let _g = rt.enter();
-            if let Some(s) = ex::venue_sub(Exchange::Binance, &sub) { ex::binance::spawn_trades(&s, tx); }
+        let binance = move |tx: Tx| { if let Some(s) = ex::venue_sub(Exchange::Binance, &sub) { ex::binance::spawn_trades(&s, tx); } };
+        match depth::relay::config().filter(|_| relay) {
+            // one relay session for every venue's market: no venue socket from this machine; what the server lacks stays out
+            Some(cfg) => {
+                let (venues, direct, h) = (f.venues.clone(), f.direct.clone(), rt.handle().clone());
+                rt.spawn(async move {
+                    let (w, target) = tokio::sync::watch::channel(depth::relay::Target { base, from_ms: None, tx: tx.clone(), rt: h });
+                    let Some(cred) = tokio::task::spawn_blocking(depth::relay::credential).await.ok().flatten() else {
+                        direct.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return binance(tx);
+                    };
+                    let st = Arc::new(Mutex::new(depth::relay::Status::default()));
+                    if let Err(e) = depth::relay::run(&cfg, &cred, &[market], &venues, 1, target, &st, |_, _| vec![]).await { eprintln!("[cell {}] relay: {e:#}", w.borrow().base) }
+                });
+                let agg = f.agg.clone();
+                rt.spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                    loop { tick.tick().await; agg.lock().unwrap().sample_heatmap(now_ms()); }
+                });
+            }
+            None => { let _g = rt.enter(); binance(tx) }
         }
         f.rt = Some(rt);
         f
@@ -2346,7 +2599,151 @@ fn fetch_plan(tip: Option<i64>, now: i64, tf: u32) -> Option<usize> {
 /// History from the local cache plus only the candles since its last bar, merged up to the
 /// timeframe's cap (so the cache grows with every run); `HISTORY_MINUTES` bars when there is no
 /// usable cache. On fetch failure the cache alone is used. The result is written back.
-async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>) -> History {
+/// Relay mode's venue bars, at most 15 s: a venue stuck behind its REST budget or the tunnel must not hold the chart's
+/// history (Hyperliquid spot never answered, the bar stayed at "History 11/12", 2026-11-04); the server's bars and the
+/// relay's live data carry the chart without it.
+async fn venue_bars(ex: Exchange, sub: &Sub, tf: u32, n: usize) -> anyhow::Result<History> {
+    tokio::time::timeout(Duration::from_secs(15), ex::history_tf(ex, sub, tf, n)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in 15 s")))
+}
+
+/// The relay mode's venue tail: bars only (funding and OI come from the server's files). Hyperliquid's
+/// fundingHistory costs as much as its candles (weight 20 of the 25% a tunneled client may use, A28): with it, two
+/// base switches in a minute queued the next one's history for 20 s and more.
+async fn venue_tail(ex: Exchange, sub: &Sub, tf: u32, n: usize) -> anyhow::Result<History> {
+    if ex != Exchange::Hyperliquid { return venue_bars(ex, sub, tf, n).await }
+    let Some(sub) = ex::venue_sub(ex, sub) else { return Ok(History::default()) };
+    tokio::time::timeout(Duration::from_secs(15), ex::hyperliquid::candles(&sub, tf, n)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in 15 s")))
+}
+
+/// Relay mode: what the last loads of recent bases built, per (venue, market, timeframe), so a switch back is the
+/// venue's bars since then instead of the server's files again (5-6 s through the user's proxy, 2026-11-04). Also on
+/// disk (`recent_key`), so a restart within RECENT_FOR takes the same path (every launch waited ~7 s for the server's
+/// today, 2026-11-11).
+type Recent = HashMap<String, (std::time::Instant, HashMap<(Exchange, Market, u32), History>)>;
+static RECENT: std::sync::LazyLock<Mutex<Recent>> = std::sync::LazyLock::new(Default::default);
+/// how long a load stays usable, and how many bases are kept (a day of heatmap is a few MB per venue-market)
+const RECENT_FOR: Duration = Duration::from_secs(3600);
+const RECENT_BASES: usize = 5;
+
+fn recent_key(base: &str, (ex, m, tf): (Exchange, Market, u32)) -> String { format!("recent:{}:{ex:?}:{m:?}:{tf}", base.to_uppercase()) }
+
+/// A kept load of `base`: this run's, else one a run wrote to disk within RECENT_FOR.
+fn recent_get(base: &str, k: (Exchange, Market, u32)) -> Option<History> {
+    let mem = RECENT.lock().unwrap().get(base).filter(|(at, _)| at.elapsed() < RECENT_FOR).and_then(|(_, m)| m.get(&k).cloned());
+    mem.or_else(|| depth::db::hist_get_since(&recent_key(base, k), now_ms() - RECENT_FOR.as_millis() as i64).and_then(|b| History::decode(&b)))
+}
+
+fn recent_put(base: &str, k: (Exchange, Market, u32), h: &History) {
+    if let Some(b) = h.encode() {
+        depth::db::hist_put(&recent_key(base, k), &b);
+        depth::db::hist_drop_before("recent:", now_ms() - RECENT_FOR.as_millis() as i64);
+    }
+    let mut r = RECENT.lock().unwrap();
+    r.entry(base.to_string()).or_insert_with(|| (std::time::Instant::now(), HashMap::new())).1.insert(k, h.clone());
+    r.retain(|_, (at, _)| at.elapsed() < RECENT_FOR);
+    while r.len() > RECENT_BASES {
+        let Some(old) = r.iter().min_by_key(|(_, (at, _))| *at).map(|(b, _)| b.clone()) else { break };
+        r.remove(&old);
+    }
+}
+
+/// Where a load's past days go when they arrive after it (the agg it seeded, to repaint): without one the load waits.
+type Late = Option<(Arc<Mutex<Agg>>, eframe::egui::Context)>;
+
+async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>, late: Late, cell: bool) -> History {
+    let own = depth::relay::config().is_some();
+    // A13: the past days from a server's files, today (not built yet) from the venue. A cell of another symbol shows one
+    // venue in direct mode: not worth the public endpoint's week of every venue (up to 110 MB)
+    if depth::server_hist::ready() && (own || !cell) {
+        let key = (ex, sub.market, tf);
+        let step = tf as i64 * 60_000;
+        let kept = recent_get(&sub.base, key);
+        if let Some(h) = kept {
+            // a market the venue does not list (kept empty, below): nothing to ask for until RECENT_FOR is up
+            if h.klines.is_empty() { return h }
+            // the venue's bars from the kept load's last one on; when the venue does not answer, the full load below
+            let t0 = std::time::Instant::now();
+            let n = h.klines.last().map_or(2, |k| ((now_ms() - k.t) / step) as usize + 2);
+            if let Ok(v) = venue_tail(ex, sub, tf, n).await {
+                let h = h.merge(v, depth::bar_cap(tf), tf);
+                depth::sys::append_log("history.log", &format!("{} {ex:?} {:?} {} {tf}m: kept load + venue {n} bars in {:.2} s\n", now_ms(), sub.market, sub.base, t0.elapsed().as_secs_f64()));
+                recent_put(&sub.base, key, &h);
+                return with_recorded_oi(h, ex, sub, tf);
+            }
+        }
+        // the past days (server files), today so far (the server's today files, A32) and the venue's last TAIL_MIN
+        // minutes at once; the venue's whole day only when the server has no today for this symbol or it falls short
+        depth::sys::append_log("history.log", &format!("{} {ex:?} {:?} {} {tf}m: start\n", now_ms(), sub.market, sub.base));
+        const TAIL_MIN: i64 = 25;
+        let since_midnight = (now_ms().rem_euclid(86_400_000) / step) as usize + 2;
+        let tail = (TAIL_MIN * 60_000 / step) as usize + 2;
+        let t0 = std::time::Instant::now();
+        // the past days only when on disk (or known to be none): the day's first load of a base shows today at once and
+        // gets the week when its download lands (it held the whole chart 20-30 s, 2026-11-11)
+        let past_now = depth::server_hist::days_cached(ex, sub.market, &sub.base);
+        let ((past, tp), (srv, ts), (venue, tt)) = tokio::join!(
+            // not bounded: a timeout fell through to paging every venue's whole history through the tunnel (slower, rate
+            // limits), and on a day's first load every market waits on the same week download. A market the server has no
+            // file for answers at once from the second load on (`server_hist::done_key`, the empty kept load below)
+            async { let r = match (&past_now, &late) {
+                (Some(p), _) => p.clone(),
+                (None, None) => depth::server_hist::days(ex, sub.market, &sub.base).await,
+                (None, Some(_)) => None,
+            }; (r, t0.elapsed().as_secs_f64()) },
+            // the public endpoint's today takes 4-20 s: the engine puts it on the drawn bars when it lands
+            async { let r = if own { tokio::time::timeout(Duration::from_secs(10), depth::server_hist::today(&sub.base)).await.ok().flatten() }
+                else { depth::server_hist::today_now(&sub.base) }; (r, t0.elapsed().as_secs_f64()) },
+            async { let r = venue_tail(ex, sub, tf, tail).await; (r, t0.elapsed().as_secs_f64()) });
+        // today's recorded series (book flow, liquidations, predicted funding, OI) ride with its candles, as the past
+        // days' do: the OFI / book flow panes were empty from midnight until the app opened. Heatmap, algos and
+        // footprint stay out: `add_recorded` adds them when today arrives (twice would double the footprint)
+        let srv = srv.and_then(|t| t.venues.get(&(ex, sub.market)).cloned()).map(|h| History {
+            klines: depth::server_hist::rollup(&h.klines, tf), heat: vec![], algo: vec![], fp: vec![], ..h
+        }).unwrap_or_default();
+        // the server's today joins the past days and reaches the venue's tail (merge drops everything older across a gap)
+        let past_end = past.as_ref().and_then(|h| h.klines.last()).map(|k| k.t.div_euclid(step) * step);
+        let joined = match (srv.klines.first(), srv.klines.last(), venue.as_ref().ok().and_then(|v| v.klines.first())) {
+            (Some(f), Some(a), b) => past_end.is_none_or(|e| f.t <= e + step) && b.is_none_or(|b| b.t <= a.t + step),
+            _ => false,
+        };
+        let (venue, how) = if joined { (venue, "tail") } else { (venue_bars(ex, sub, tf, since_midnight).await, "whole day") };
+        depth::sys::append_log("history.log", &format!("{} {ex:?} {:?} {} {tf}m: past {tp:.2} s ({}), server today {ts:.2} s ({} bars), venue {how} {:.2} s ({}), total {:.2} s\n", now_ms(), sub.market, sub.base,
+            if past.is_some() { "ok" } else { "none" }, srv.klines.len(), tt, venue.as_ref().map_or_else(|e| format!("{e:#}").chars().take(80).collect(), |h| format!("{} bars", h.klines.len())), t0.elapsed().as_secs_f64()));
+        // the server streams every traded instrument: no past, no today and a venue refusal means the venue does
+        // not list it (SPCX has no spot on Binance / Bitget / Bybit / OKX: eight "errors" per base switch)
+        // a venue answers a market it does not list with an error or with no bars (Lighter: none)
+        if past.is_none() && srv.klines.is_empty() && venue.as_ref().map_or(true, |v| v.klines.is_empty()) { recent_put(&sub.base, key, &History::default()); return History::default() }
+        if past_now.is_none() && let Some((agg, ctx)) = late && (!srv.klines.is_empty() || venue.as_ref().is_ok_and(|v| !v.klines.is_empty())) {
+            let mut h = if joined { srv } else { History::default() };
+            if let Ok(f) = venue { h = h.merge(f, depth::bar_cap(tf), tf) }
+            let h = with_recorded_oi(h, ex, sub, tf);
+            depth::sys::append_log("history.log", &format!("{} {ex:?} {:?} {} {tf}m: today first, {} bars in {:.2} s; past days follow\n", now_ms(), sub.market, sub.base, h.klines.len(), t0.elapsed().as_secs_f64()));
+            let (base, market, today) = (sub.base.clone(), sub.market, h.clone());
+            tokio::spawn(async move {
+                let Some(mut p) = depth::server_hist::days(ex, market, &base).await else { return };
+                depth::sys::append_log("history.log", &format!("{} {ex:?} {market:?} {base} {tf}m: past days added, {} bars, {:.2} s after the start\n", now_ms(), p.klines.len(), t0.elapsed().as_secs_f64()));
+                p.klines = depth::server_hist::rollup(&p.klines, tf);
+                {
+                    // ponytail: one aggregate rebuild per venue-market as each lands (they land together, from one
+                    // shared download); batch them if that shows up in frame times
+                    let mut a = agg.lock().unwrap();
+                    if tf <= 1 { a.prepend_history(ex, market, &p); a.add_recorded(ex, market, &p); a.finish_history() }
+                    else { a.prepend_history_tf(ex, market, tf, &p); a.finish_history_tf(tf) }
+                }
+                recent_put(&base, key, &p.merge(today, depth::bar_cap(tf), tf));
+                ctx.request_repaint();
+            });
+            return h;
+        }
+        if let Some(mut h) = past {
+            h.klines = depth::server_hist::rollup(&h.klines, tf);
+            if joined { h = h.merge(srv, depth::bar_cap(tf), tf) }
+            // a venue that refuses this region adds nothing for today: the server's today and the relay's live data continue the chart
+            if let Ok(f) = venue { h = h.merge(f, depth::bar_cap(tf), tf) }
+            recent_put(&sub.base, key, &h);
+            return with_recorded_oi(h, ex, sub, tf);
+        }
+    }
     let key = cache_key(ex, sub, tf);
     let cached: Option<History> = depth::db::hist_get(&key).and_then(|b| History::decode(&b));
     let need = fetch_plan(cached.as_ref().and_then(|c| c.klines.last()).map(|k| k.t), now_ms(), tf);
@@ -2653,6 +3050,36 @@ mod tests {
     use super::*;
     use depth::Side;
     use trade::AccEvent as E;
+
+    /// Relay-mode base switches as the app makes them (every venue x spot / perp x 1m / 60m at once), against the
+    /// real core server: `DEPTH_RELAY=wss://<core server> [BASES=BTC,HYPE,SOL] [GAP_S=10] cargo test -p
+    /// t1-ui --release relay_switch_timing -- --ignored --nocapture` (the credential from the Keychain).
+    #[test]
+    #[ignore]
+    fn relay_switch_timing() {
+        let endpoint = std::env::var("DEPTH_RELAY").expect("DEPTH_RELAY: the core server's endpoint");
+        depth::source::set_mode(depth::source::Mode::Relay);
+        depth::relay::set(Some(depth::relay::Config { endpoint: endpoint.clone() }));
+        depth::tunnel::set(Some(&endpoint));
+        assert!(depth::relay::credential().is_some(), "no relay credential in the Keychain");
+        let bases = std::env::var("BASES").unwrap_or("BTC,HYPE,SOL,HYPE,BTC".into());
+        let gap = std::env::var("GAP_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10u64);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let venues = [Exchange::Binance, Exchange::Bybit, Exchange::Okx, Exchange::Bitget, Exchange::Hyperliquid, Exchange::Lighter];
+        for base in bases.split(',') {
+            let t0 = std::time::Instant::now();
+            let stats = Arc::new(Mutex::new(Stats::default()));
+            let jobs: Vec<_> = venues.iter().flat_map(|&e| HISTORY_MARKETS.into_iter().flat_map(move |m| [1u32, 60].map(move |tf| (e, m, tf)))).map(|(e, m, tf)| {
+                let (stats, sub) = (stats.clone(), Sub { market: m, base: base.into(), quote: "USDT".into() });
+                rt.spawn(async move { let h = cached_history(e, &sub, tf, &stats, None, false).await; (e, m, tf, h.klines.len(), t0.elapsed().as_secs_f64()) })
+            }).collect();
+            let mut done: Vec<_> = jobs.into_iter().map(|j| rt.block_on(j).unwrap()).collect();
+            done.sort_by(|a, b| b.4.total_cmp(&a.4));
+            let slow: Vec<String> = done.iter().take(4).map(|(e, m, tf, n, s)| format!("{e:?} {m:?} {tf}m {n} bars {s:.1}s")).collect();
+            eprintln!("SWITCH {base}: all {:.1} s; slowest {}", t0.elapsed().as_secs_f64(), slow.join(", "));
+            std::thread::sleep(Duration::from_secs(gap));
+        }
+    }
 
     fn pos(side: Side, qty: f64) -> Position {
         Position { ex: Exchange::Binance, symbol: "BTCUSDT".into(), side, qty, entry: 100.0, mark: 0.0, liq: None, upnl: 0.0, lev: 0.0, margin: 0.0, cross: None }
@@ -3128,29 +3555,39 @@ mod tests {
     }
 }
 
+/// A29: a REST read skipped because the core server's snapshot covers that venue-market (never logged as an error).
+#[derive(Debug)]
+struct FromServer;
+impl std::fmt::Display for FromServer { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("from the core server") } }
+impl std::error::Error for FromServer {}
+
+async fn unless<T>(skip: bool, f: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> { if skip { Err(FromServer.into()) } else { f.await } }
+
+fn log_fetch(e: &anyhow::Error, what: &str) { if !e.is::<FromServer>() { eprintln!("[tickers {what}] {e:#}") } }
+
+/// A29: the server's snapshot of (ex, market) is usable when fresh and carrying 24 h volumes (OKX's rows hold mark /
+/// OI only until the collector streams a ticker channel for it: REST then).
+fn server_covers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, ex: Exchange, m: Market, now: i64) -> bool {
+    server.get(&(ex, m)).is_some_and(|(at, rows)| now - *at <= 120_000 && rows.iter().any(|r| r.row.quote_vol > 0.0))
+}
+
 /// Every USDT/USDC-quoted base on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
 /// Hyperliquid, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
-/// quote volume and open interest summed. A venue that fails is skipped.
-/// A venue switched off in the status bar (`off`) is never asked: MEXC's 2 MB contract list and every ticker list were
-/// read regardless.
-/// a fetch `all_tickers` leaves out (its venue is switched off)
-#[derive(Debug)]
-struct Off;
-impl std::fmt::Display for Off { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("venue switched off") } }
-impl std::error::Error for Off {}
-async fn unless<T>(skip: bool, f: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> { if skip { Err(Off.into()) } else { f.await } }
-fn log_fetch(e: &anyhow::Error, what: &str) { if !e.is::<Off>() { eprintln!("[tickers {what}] {e:#}") } }
-
-async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
+/// quote volume and open interest summed. A venue that fails is skipped. A29: in relay mode the core server's
+/// `Tickers` rows (`server`, from `relay::Status`) stand in for the REST reads of the venue-markets they cover: the
+/// server wins, those venues are not polled (what remains is tunneled REST at P3).
+async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
     use depth::{num, ws};
     let ok = |b: &str| !b.is_empty() && !b.contains('_') && !b.contains('-') && b.is_ascii();
     let unify = depth::hunter::unify;
     let hl_req = serde_json::json!({"type": "metaAndAssetCtxs"});
     let mut fund: HashMap<(Exchange, String), VenueFunding> = HashMap::new();
+    let now = now_ms();
+    // a venue switched off in the status bar is never asked; one the server covers is read from its rows
+    let have = |ex: Exchange, m: Market| off.contains(&ex) || server_covers(server, ex, m, now);
     // Binance: rates and next times for all perps; intervals other than 8h are listed in fundingInfo
-    let no = |e: Exchange| off.contains(&e);
-    let (pi, fi) = tokio::join!(unless(no(Exchange::Binance), ws::get_json("https://fapi.binance.com/fapi/v1/premiumIndex")),
-        unless(no(Exchange::Binance), ws::get_json("https://fapi.binance.com/fapi/v1/fundingInfo")));
+    let (pi, fi) = tokio::join!(unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/premiumIndex")),
+        unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/fundingInfo")));
     let mut bin_iv: HashMap<String, f64> = HashMap::new();
     if let Ok(v) = fi { for x in v.as_array().into_iter().flatten() { if let Some(s) = x["symbol"].as_str() { bin_iv.insert(s.into(), num(&x["fundingIntervalHours"])); } } }
     if let Ok(v) = pi {
@@ -3164,19 +3601,19 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
     // Binance spot is read here and shared with it
     let url = |s: Src| s.url();
     let (bf, bs, by, ox, hl) = tokio::join!(
-        unless(no(Exchange::Binance), ws::get_json("https://fapi.binance.com/fapi/v1/ticker/24hr")),
-        unless(no(Exchange::Binance), shared(url(Src::BinanceSpot), 0, ws::get_json(url(Src::BinanceSpot)))),
-        unless(no(Exchange::Bybit), shared(url(Src::BybitPerp), 90_000, ws::get_json(url(Src::BybitPerp)))),
-        unless(no(Exchange::Okx), shared(url(Src::OkxPerp), 90_000, ws::get_json(url(Src::OkxPerp)))),
-        unless(no(Exchange::Hyperliquid), shared(url(Src::HlPerp), 90_000, ws::post_json(url(Src::HlPerp), &hl_req))),
+        unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/ticker/24hr")),
+        unless(have(Exchange::Binance, Market::Spot), shared(url(Src::BinanceSpot), 0, ws::get_json(url(Src::BinanceSpot)))),
+        unless(have(Exchange::Bybit, Market::Perp), shared(url(Src::BybitPerp), 90_000, ws::get_json(url(Src::BybitPerp)))),
+        unless(have(Exchange::Okx, Market::Perp), shared(url(Src::OkxPerp), 90_000, ws::get_json(url(Src::OkxPerp)))),
+        unless(have(Exchange::Hyperliquid, Market::Perp), shared(url(Src::HlPerp), 90_000, ws::post_json(url(Src::HlPerp), &hl_req))),
     );
     let (bg, gt, mx, oo, mm) = tokio::join!(
-        unless(no(Exchange::Bitget), shared(url(Src::BitgetPerp), 90_000, ws::get_json(url(Src::BitgetPerp)))),
-        unless(no(Exchange::Gate), shared(url(Src::GatePerp), 90_000, ws::get_json(url(Src::GatePerp)))),
-        unless(no(Exchange::Mexc), shared(url(Src::MexcPerp), 90_000, ws::get_json(url(Src::MexcPerp)))),
-        unless(no(Exchange::Okx), shared(url(Src::OkxOi), 90_000, ws::get_json(url(Src::OkxOi)))),
+        unless(have(Exchange::Bitget, Market::Perp), shared(url(Src::BitgetPerp), 90_000, ws::get_json(url(Src::BitgetPerp)))),
+        unless(off.contains(&Exchange::Gate), shared(url(Src::GatePerp), 90_000, ws::get_json(url(Src::GatePerp)))),
+        unless(off.contains(&Exchange::Mexc), shared(url(Src::MexcPerp), 90_000, ws::get_json(url(Src::MexcPerp)))),
+        unless(have(Exchange::Okx, Market::Perp), shared(url(Src::OkxOi), 90_000, ws::get_json(url(Src::OkxOi)))),
         // contract sizes (MEXC OI is in contracts): 2 MB, read once an hour
-        unless(no(Exchange::Mexc), shared(url(Src::MexcMeta), 3_600_000, ws::get_json(url(Src::MexcMeta)))),
+        unless(off.contains(&Exchange::Mexc), shared(url(Src::MexcMeta), 3_600_000, ws::get_json(url(Src::MexcMeta)))),
     );
     // OKX oiCcy and MEXC contractSize per native symbol
     let okx_oi: HashMap<String, f64> = oo.iter().flat_map(|(_, v)| v["data"].as_array().cloned().unwrap_or_default())
@@ -3276,6 +3713,23 @@ async fn all_tickers(off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>,
             }
         },
         Err(e) => log_fetch(&e, "mexc"),
+    }
+    // A29: the server's rows for the venue-markets it covers: the venues' own 24 h numbers, funding hourly already
+    for ((ex, m), (_, rows)) in server.iter().filter(|((ex, m), _)| have(*ex, *m)) {
+        let perp = *m == Market::Perp;
+        for t in rows {
+            let r = &t.row;
+            if !matches!(&*t.quote, "USDT" | "USDC") { continue }
+            let Some(b) = unify(*ex, &t.base) else { continue };
+            let last = if r.last > 0.0 { r.last } else { r.mark };
+            let chg = if r.open24h > 0.0 && last > 0.0 { (last / r.open24h - 1.0) * 100.0 } else { 0.0 };
+            let fh = (perp && r.funding != 0.0).then_some(r.funding);
+            if perp && r.funding_hours > 0 && r.funding != 0.0 {
+                let key = if *ex == Exchange::Hyperliquid { format!("{b}USDT") } else { t.symbol.to_string() };
+                fund.insert((*ex, key), VenueFunding { rate: r.funding * f64::from(r.funding_hours), interval_h: f64::from(r.funding_hours), next_ms: r.next_funding_ms });
+            }
+            push(*ex, &b, last, chg, r.quote_vol, r.high, r.low, r.vol, if perp { r.oi } else { 0.0 }, fh);
+        }
     }
     let mut by_base: std::collections::HashMap<String, Ticker> = Default::default();
     for (ex, b, last, chg, vol, hi, lo, bvol, oi, fh) in rows {
@@ -3390,10 +3844,12 @@ fn hunt_alive(hunt: &Mutex<Hunt>, ex: Exchange, err: Option<String>) {
 /// scores from the stored hours, and 30 days of Binance (else Bybit) 1h klines for every coin above the
 /// volume floor still collecting. Venues switched off in the status bar are left out.
 fn spawn_hunter(rt: &tokio::runtime::Runtime, off: &std::collections::HashSet<Exchange>, scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>,
-    tickers: Arc<Mutex<Vec<Ticker>>>, funding: Arc<Mutex<HashMap<(Exchange, String), VenueFunding>>>, ctx: eframe::egui::Context) {
+    tickers: Arc<Mutex<Vec<Ticker>>>, funding: Arc<Mutex<HashMap<(Exchange, String), VenueFunding>>>, relay: Arc<Mutex<depth::relay::Status>>, ctx: eframe::egui::Context) {
     use depth::hunter::{liqs, parse};
     for (i, (ex, jobs)) in HUNT_JOBS.into_iter().filter(|j| !off.contains(&j.0)).enumerate() {
-        rt.spawn(hunt_venue(ex, jobs, Duration::from_millis(2_000 * i as u64), scan.clone(), hunt.clone()));
+        // P3: the scanner's REST waits behind chart history (P1); Hyperliquid's 1,200 weight a minute was spent here
+        // and history loads queued 30 s at a time (123 waits in one session, 2026-11-03)
+        rt.spawn(depth::ws::with_prio(depth::ws::Prio::P3, hunt_venue(ex, jobs, Duration::from_millis(2_000 * i as u64), scan.clone(), hunt.clone(), relay.clone())));
     }
     let binance = !off.contains(&Exchange::Binance);
     if binance {
@@ -3618,8 +4074,34 @@ async fn hunt_binance(scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>, boot: Arc<
     }
 }
 
-/// One venue's polls (`HUNT_JOBS`): each 15 s slot sends the most overdue payload's request, if any is due.
-async fn hunt_venue(ex: Exchange, jobs: &'static [(Src, u32)], delay: Duration, scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>) {
+/// A29: the venue-market a scanner payload describes (its meta / contract-list payloads: None).
+fn src_market(src: Src) -> Option<(Exchange, Market)> {
+    Some(match src {
+        Src::BybitPerp => (Exchange::Bybit, Market::Perp), Src::BybitSpot => (Exchange::Bybit, Market::Spot),
+        Src::OkxPerp | Src::OkxOi | Src::OkxFunding => (Exchange::Okx, Market::Perp), Src::OkxSpot => (Exchange::Okx, Market::Spot),
+        Src::BitgetPerp => (Exchange::Bitget, Market::Perp), Src::BitgetSpot => (Exchange::Bitget, Market::Spot),
+        Src::HlPerp => (Exchange::Hyperliquid, Market::Perp),
+        _ => return None,
+    })
+}
+
+/// A29: the scanner's ticks from the core server's snapshot of (ex, market); None when it has no fresh one with
+/// volumes (the venue's REST poll then runs as before, through the tunnel in relay mode).
+fn server_ticks(relay: &Mutex<depth::relay::Status>, ex: Exchange, m: Market) -> Option<Vec<depth::hunter::Tick>> {
+    let st = relay.lock().unwrap();
+    if !server_covers(&st.tickers, ex, m, now_ms()) { return None }
+    let perp = m == Market::Perp;
+    let pos = |x: f64| (x > 0.0).then_some(x);
+    Some(st.tickers[&(ex, m)].1.iter().filter(|t| matches!(&*t.quote, "USDT" | "USDC")).filter_map(|t| {
+        let r = &t.row;
+        Some(depth::hunter::Tick { ex, spot: !perp, base: depth::hunter::unify(ex, &t.base)?, px: if r.last > 0.0 { r.last } else { r.mark },
+            qvol: pos(r.quote_vol), bvol: pos(r.vol), oi: pos(r.oi).filter(|_| perp), fund: (perp && r.funding != 0.0).then_some(r.funding) })
+    }).collect())
+}
+
+/// One venue's polls (`HUNT_JOBS`): each 15 s slot sends the most overdue payload's request, if any is due. A29: a
+/// payload the core server's snapshot covers is read from it instead (no request); the meta payloads stay REST.
+async fn hunt_venue(ex: Exchange, jobs: &'static [(Src, u32)], delay: Duration, scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>, relay: Arc<Mutex<depth::relay::Status>>) {
     tokio::time::sleep(delay).await;
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3629,6 +4111,12 @@ async fn hunt_venue(ex: Exchange, jobs: &'static [(Src, u32)], delay: Duration, 
         tick.tick().await;
         let Some(i) = (0..jobs.len()).filter(|&i| due[i] <= n).min_by_key(|&i| due[i]) else { continue };
         let (src, every) = jobs[i];
+        if let Some(ticks) = src_market(src).and_then(|(e, m)| server_ticks(&relay, e, m)) {
+            due[i] = n + every;
+            scan.lock().unwrap().ingest(now_ms(), ticks);
+            hunt_alive(&hunt, ex, None);
+            continue;
+        }
         let r = match src {
             // shared with the picker's minute poll (all_tickers)
             Src::BybitPerp | Src::OkxPerp => shared(src.url(), 14_000, depth::ws::get_json(src.url())).await,
@@ -3684,7 +4172,7 @@ mod hunter_live {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let hunt: Arc<Mutex<Hunt>> = Default::default();
         let scan: Arc<Mutex<Scan>> = Default::default();
-        spawn_hunter(&rt, &Default::default(), scan.clone(), hunt.clone(), Default::default(), Default::default(), Default::default());
+        spawn_hunter(&rt, &Default::default(), scan.clone(), hunt.clone(), Default::default(), Default::default(), Default::default(), Default::default());
         let secs: u64 = std::env::var("HUNTER_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(75);
         // halfway the page would have sent its top rows: Binance's OI history is read for those
         std::thread::sleep(Duration::from_secs(secs / 2));

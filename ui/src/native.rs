@@ -159,12 +159,16 @@ impl App {
         let tpsl_wait: Vec<Value> = acc.tpsl_wait.iter().map(|w| json!({"ex": ex_name(w.ex), "symbol": w.symbol, "pos": side_name(w.pos), "tp": w.tp, "sl": w.sl,
             "trigger": if w.trigger == trade::tpsl::Trigger::Last { "last" } else { "mark" }, "client_id": w.client_id, "order_id": w.order_id, "filled": w.filled_ms.is_some(), "created_ms": w.created_ms})).collect();
         let tests = self.eng.key_tests.lock().unwrap().clone();
+        let wd = self.eng.wd_keys.lock().unwrap().clone();
+        let tail_of = |k: &trade::Keys| -> String { k.key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect() };
         let keys: Vec<Value> = trade::KEY_VENUES.iter().map(|&e| {
             // the Keychain's keys, never the demo ones
-            let tail: Option<String> = self.eng.real_keys.get(&e).map(|k| k.key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect());
+            let tail: Option<String> = self.eng.real_keys.get(&e).map(tail_of);
+            let wd_tail: Option<String> = wd.get(&e).map(tail_of);
             let (lk, ls, lx) = trade::key_fields(e);
             json!({"ex": ex_name(e), "configured": tail.is_some(), "tail": tail, "verified": trade::VERIFIED.contains(&e) || depth::demo::on(),
-                   "test": tests.get(&e).map(|(ok, m)| json!({"ok": ok, "msg": m})), "labels": [lk, ls, lx]})
+                   "test": tests.get(&e).map(|(ok, m)| json!({"ok": ok, "msg": m})), "labels": [lk, ls, lx],
+                   "wd_ok": trade::WITHDRAW_VENUES.contains(&e), "wd_configured": wd_tail.is_some(), "wd_tail": wd_tail})
         }).collect();
         let pm = trade::is_pm();
         let transferring = acc.transferring;
@@ -195,6 +199,12 @@ impl App {
                 "book_bid_usd": usd(&b), "book_ask_usd": usd(&k), "book_band": band, "carry": carry,
             })
         };
+        let relay = {
+            let r = self.eng.relay.lock().unwrap();
+            json!({"state": format!("{:?}", r.state), "error": r.error, "venues": r.venues.iter().map(|(e, m)| format!("{} {m:?}", ex_name(*e))).collect::<Vec<_>>()})
+        };
+        let sources: Vec<Value> = self.eng.sources.lock().unwrap().iter()
+            .map(|s| json!({"ex": ex_name(s.ex), "src": format!("{:?}", s.src), "why": s.why, "p90_ms": s.p90_ms})).collect();
         json!({
             "base": self.eng.base, "mode": format!("{:?}", self.mode), "lang": super::lang_code(), "langs": super::LANGS, "demo": depth::demo::on(),
             "header": header, "trade": trade_v,
@@ -208,6 +218,7 @@ impl App {
             "book_click": self.trade.fill.map(|(e, px)| json!({"ex": ex_name(e), "px": px})),
             "tradable": trade::TRADABLE.iter().map(|e| ex_name(*e)).collect::<Vec<_>>(),
             "risk": risk, "kill": kill, "plans": plans,
+            "relay": relay, "sources": sources,
         }).to_string()
     }
 
@@ -225,6 +236,10 @@ impl App {
             "set_lang" => super::set_lang(v["lang"].as_str().unwrap_or("en")),
             "set_prefs" => {
                 let old = (self.prefs.proxy, self.prefs.proxy_url.clone());
+                let relay = |p: &super::settings::Prefs| (p.source, p.relay_endpoint.clone());
+                let old_relay = relay(&self.prefs);
+                let tunnel = |p: &super::settings::Prefs| (p.trade_tunnel, p.relay_endpoint.clone());
+                let old_tunnel = tunnel(&self.prefs);
                 let was_demo = self.prefs.demo;
                 self.prefs = super::settings::merge_prefs(&self.prefs, &v["prefs"])?;
                 self.prefs.apply(ctx);
@@ -232,12 +247,23 @@ impl App {
                 // the account streams restart on the other account; market connections stay
                 if self.prefs.demo != was_demo { self.eng.set_demo(self.prefs.demo); }
                 // every stream reconnects through the new route now; private ones re-snapshot
-                if old != (self.prefs.proxy, self.prefs.proxy_url.clone()) {
+                // A20: the account streams reconnect through (or off) the trading tunnel; REST follows at once
+                if old != (self.prefs.proxy, self.prefs.proxy_url.clone()) || old_tunnel != tunnel(&self.prefs) {
                     self.pending_restart = true;
                     self.eng.restart_streams();
                     self.eng.restart_hunter(ctx);
                 }
+                // relay mode or its server changed: market data reconnects (the engine reads depth::relay::config)
+                if old_relay != relay(&self.prefs) { self.pending_restart = true; }
             }
+            // the relay credential (A14, it holds the user's private key): Keychain only, never settings.json or a log
+            "relay_credential" => {
+                let s = s("credential");
+                depth::relay::Credential::parse(&s).map_err(|e| format!("{e:#}"))?;
+                depth::relay::set_credential(s.trim()).map_err(|e| format!("{e:#}"))?;
+                if self.prefs.source != depth::source::Mode::Direct { self.pending_restart = true; }
+            }
+            "relay_credential_status" => return Ok(json!({"set": depth::relay::credential().is_some()})),
             // the daily loss stop counts from now
             "risk_reset" => self.eng.account.lock().unwrap().day_start.1.clear(),
             "set_route" => { self.route = serde_json::from_value(v["route"].clone()).map_err(|e| e.to_string())?; }
@@ -418,6 +444,13 @@ impl App {
                 let r = super::engine::AutoTopUp { enabled: v["enabled"].as_bool().unwrap_or(false), min: f("min").unwrap_or(0.0), target: f("target").unwrap_or(0.0) };
                 self.eng.account.lock().unwrap().auto.insert(exv()?, r);
             }
+            "save_keys" if s("role") == "withdraw" => {
+                let e = exv()?;
+                let extra = s("extra");
+                trade::save_keys_as(e, trade::Role::Withdraw, &s("key"), &s("secret"), (!extra.trim().is_empty()).then_some(extra.as_str())).map_err(|e| format!("{e:#}"))?;
+                match trade::keychain_as(e, trade::Role::Withdraw) { Some(k) => { self.eng.wd_keys.lock().unwrap().insert(e, k); } None => return Err("saved, but the Keychain did not give it back".into()) }
+            }
+            "delete_keys" if s("role") == "withdraw" => { let e = exv()?; trade::delete_keys_as(e, trade::Role::Withdraw); self.eng.wd_keys.lock().unwrap().remove(&e); }
             "save_keys" => {
                 let e = exv()?;
                 let extra = s("extra");

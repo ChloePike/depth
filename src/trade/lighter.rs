@@ -89,7 +89,7 @@ fn private_key(k: &Keys) -> Result<zk::Scalar> {
 async fn get(path: &str, auth: Option<&str>) -> Result<Value> {
     let url = format!("{}{path}", host());
     ws::check_paused(&url)?;
-    let mut req = ws::http().get(&url);
+    let mut req = ws::trade_http().get(&url);
     if let Some(a) = auth { req = req.header("authorization", a); }
     let r = req.send().await?;
     let st = r.status().as_u16();
@@ -107,7 +107,7 @@ fn form_escape(s: &str) -> String {
 async fn send_tx(tx_type: u8, info: &str) -> Result<Value> {
     let url = format!("{}/api/v1/sendTx", host());
     ws::check_paused(&url)?;
-    let r = ws::http().post(&url).header("Content-Type", "application/x-www-form-urlencoded")
+    let r = ws::trade_http().post(&url).header("Content-Type", "application/x-www-form-urlencoded")
         .body(format!("tx_type={tx_type}&tx_info={}", form_escape(info))).send().await?;
     let st = r.status().as_u16();
     let body = r.text().await?;
@@ -327,7 +327,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
             let (a, _) = account(&k)?;
             let mkts = markets(false).await?;
             let token = auth_token(&k, 600)?;
-            let spec = ws::Spec::new("lighter account", ws_url())
+            let spec = ws::Spec::new("lighter account", ws_url()).account()
                 .sub(json!({"type": "subscribe", "channel": format!("account_all_positions/{a}")}).to_string())
                 .sub(json!({"type": "subscribe", "channel": format!("account_all_orders/{a}"), "auth": token}).to_string())
                 .sub(json!({"type": "subscribe", "channel": format!("user_stats/{a}")}).to_string())

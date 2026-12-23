@@ -99,5 +99,7 @@ Dark = Dunkel
 Light = Hell
 Binance perp only (direct mode) = Nur Binance-Perp (Direktmodus)
 Binance spot only (direct mode) = Nur Binance-Spot (Direktmodus)
+No spot market = Kein Spot-Markt
+No perp market = Kein Perp-Markt
 No Binance spot market (direct mode) = Kein Binance-Spot-Markt (Direktmodus)
 No Binance perp market (direct mode) = Kein Binance-Perp-Markt (Direktmodus)

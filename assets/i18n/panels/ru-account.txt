@@ -78,7 +78,6 @@ Limit = Лимит
 Limit Close in Order Panel = Лимитное закрытие в панели ордеров
 Liq. Price = Цена ликв.
 Loading… = Загрузка…
-Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server. = Локальный мультибиржевой торговый терминал. Работает целиком на этом Mac: без ретрансляторов и серверов.
 macOS Keychain (depth) = Связка ключей macOS (depth)
 Maker = Мейкер
 Margin = Маржа

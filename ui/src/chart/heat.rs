@@ -38,7 +38,7 @@ impl Chart {
             if let Some(h) = a.heat.get(&smarket) {
                 // the series: interval and market (a switch starts the bars over)
                 let key = (self.tf as u64) << 8 | smarket as u64;
-                self.cache.update(key, h.bin, 0, self.tf * 60_000, |since| h.cols.iter().filter(move |c| c.0 > since).cloned());
+                self.cache.update(key, h.bin, h.ver, self.tf * 60_000, |since| h.columns_since(since));
                 // recorded live from the book: on long intervals it starts as the current bar only
                 let bin = self.cache.bin;
                 if let Some((tex, g)) = self.cache.texture(ui.ctx()) { quad(tex, g, bin); }
@@ -79,14 +79,19 @@ mod tests {
     use depth::agg::Heatmap;
 
     #[test]
-    fn samples_fold_into_one_column_per_bar() {
+    fn recorded_minutes_replace_the_samples_of_their_minute() {
         let mut h = Heatmap { bin: 1.0, ..Default::default() };
         for (ts, q) in [(1, 40.0), (15_000, 0.0), (30_000, 0.0), (45_000, 0.0), (60_000, 40.0), (61_000, 0.0)] {
             h.cols.push_back((ts, vec![(100, q), (101, 1.0)]));
         }
         let mut c = HeatCache::default();
-        c.update(1, h.bin, 0, 60_000, |s| h.cols.iter().filter(move |c| c.0 > s).cloned());
-        let (_, g) = c.texture(&egui::Context::default()).unwrap();
+        c.update(1, h.bin, h.ver, 60_000, |s| h.columns_since(s));
+        let ctx = egui::Context::default();
+        assert!(c.texture(&ctx).is_some());
+        // relay mode: the server's recorded minute 0 replaces the four samples (a new version: folded again)
+        h.minute(0, 1.0, 100, &[40.0, 1.0], 1.0);
+        c.update(1, h.bin, h.ver, 60_000, |s| h.columns_since(s));
+        let (_, g) = c.texture(&ctx).unwrap();
         assert_eq!(g.cols, 2);
     }
 }

@@ -99,5 +99,7 @@ Dark = Escuro
 Light = Claro
 Binance perp only (direct mode) = Apenas perpétuo da Binance (modo direto)
 Binance spot only (direct mode) = Apenas spot da Binance (modo direto)
+No spot market = Sem mercado spot
+No perp market = Sem mercado perpétuo
 No Binance spot market (direct mode) = Sem mercado spot na Binance (modo direto)
 No Binance perp market (direct mode) = Sem mercado perpétuo na Binance (modo direto)

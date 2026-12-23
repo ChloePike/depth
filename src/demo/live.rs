@@ -428,7 +428,8 @@ mod tests {
     const R: Rules = Rules { tick: 0.1, step: 0.001, min_qty: 0.001, min_notional: 0.0 };
 
     fn req(pos: Side, close: bool, kind: Kind, qty: f64) -> OrderReq { OrderReq { symbol: "BTCUSDT".into(), pos, close, kind, qty, client_id: None, attach: None } }
-    fn msg(ex: Exchange, ev: Event) -> Msg { Msg { ex, market: Market::Perp, symbol: "BTCUSDT".into(), ts: 0, recv: 0, ev } }
+    fn msg(ex: Exchange, ev: Event) -> Msg { Msg { ex, market: Market::Perp, symbol: "BTCUSDT".into(), ts: 0, recv: 0, ev, by: None }
+    }
 
     /// A local account with Bybit's stream registered, and that stream's receiver.
     fn acct() -> (Live, tokio::sync::mpsc::UnboundedReceiver<(Exchange, AccEvent)>) {

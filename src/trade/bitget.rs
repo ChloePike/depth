@@ -30,7 +30,7 @@ pub(super) async fn bitget(k: &Keys, post: bool, path: &str, query: &[(&str, Str
     let method = if post { "POST" } else { "GET" };
     let url = format!("{REST}{path_q}");
     ws::check_paused(&url)?;
-    let req = if post { ws::http().post(&url).body(body.clone()) } else { ws::http().get(&url) };
+    let req = if post { ws::trade_http().post(&url).body(body.clone()) } else { ws::trade_http().get(&url) };
     let r = req.header("ACCESS-KEY", &k.key).header("ACCESS-SIGN", sign(&k.secret, &format!("{ts}{method}{path_q}{body}")))
         .header("ACCESS-TIMESTAMP", ts.to_string()).header("ACCESS-PASSPHRASE", k.extra.as_deref().unwrap_or_default())
         .header("Content-Type", "application/json").header("locale", "en-US").send().await?;
@@ -257,7 +257,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
             {"instType": PT, "channel": "account", "coin": "default"}]});
         // ponytail: subscribe is sent right after login without waiting for the ack (ws::once sends all subs
         // up front); if Bitget ever rejects it as "not logged in", ws::Spec needs a send-after-ack hook
-        let spec = ws::Spec::new("bitget account", WS).login_first().sub(login.to_string()).sub(sub.to_string())
+        let spec = ws::Spec::new("bitget account", WS).account().login_first().sub(login.to_string()).sub(sub.to_string())
             .ping(std::time::Duration::from_secs(30), "ping");
         let (mut logged_in, mut auth_failed, mut acks) = (false, false, 0);
         let mut held = HashSet::new();

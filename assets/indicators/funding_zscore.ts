@@ -1,6 +1,6 @@
 /// <reference path="./depth.d.ts" />
 // Funding against its own recent range: |z| above 2 marks a crowded side (perp). The predicted rate where the
-// chart has it (live), else the last settled one (venue history).
+// chart has it (live, and recorded history in relay mode), else the last settled one (venue history).
 export const meta = { name: "Funding z-score" };
 
 export default function (d: Data): Plot[] {

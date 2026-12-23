@@ -98,6 +98,12 @@ opt.none = No option data on this venue
 
 status.msgs = msg/s
 status.backlog = Backlog
+status.dropped = Dropped
+status.dropped_tip = Messages dropped because the data queue was full (the app could not keep up)
+status.relay = Relay
+status.relay_connecting = connecting
+status.relay_live = live
+status.relay_failed = failed, direct mode
 status.mem = Memory
 status.scope_on = Connected: click to disconnect
 status.scope_off = Disconnected: click to connect

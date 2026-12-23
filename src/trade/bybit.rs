@@ -14,10 +14,10 @@ pub(super) async fn bybit(k: &Keys, get: bool, path: &str, params: Value) -> Res
     let recv = if get { RECV_READ } else { RECV_WRITE };
     let (payload, req) = if get {
         let q = params.as_object().map(|o| o.iter().map(|(a, b)| format!("{a}={}", b.as_str().map(String::from).unwrap_or(b.to_string()))).collect::<Vec<_>>().join("&")).unwrap_or_default();
-        (q.clone(), ws::http().get(format!("{}{path}?{q}", bybit_url())))
+        (q.clone(), ws::trade_http().get(format!("{}{path}?{q}", bybit_url())))
     } else {
         let b = params.to_string();
-        (b.clone(), ws::http().post(format!("{}{path}", bybit_url())).header("Content-Type", "application/json").body(b))
+        (b.clone(), ws::trade_http().post(format!("{}{path}", bybit_url())).header("Content-Type", "application/json").body(b))
     };
     let url = format!("{}{path}", bybit_url());
     ws::check_paused(&url)?;
@@ -25,8 +25,10 @@ pub(super) async fn bybit(k: &Keys, get: bool, path: &str, params: Value) -> Res
         .header("X-BAPI-RECV-WINDOW", recv.to_string()).header("X-BAPI-SIGN", sign(k, ts, recv, &payload)).send().await?;
     let st = r.status().as_u16();
     let body = r.text().await?;
-    // Bybit answers an IP ban with 403
-    ws::note_limit(&url, if st == 403 { 418 } else { st }, None, &body);
+    // a 403 is an IP ban (note_limit pauses the host) or CloudFront's country block of a US exit, which is no limit:
+    // it is a geo refusal (the account calls of that machine need the core server's trade tunnel, A20)
+    ws::note_limit(&url, st, None, &body);
+    if body.contains("country") { ws::note_geo(&url, st) }
     let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("bybit {path}: HTTP {st}: {}", &body[..body.len().min(200)]))?;
     if v["retCode"].as_i64() != Some(0) { bail!("bybit {path}: {} ({})", v["retMsg"].as_str().unwrap_or("?"), v["retCode"]); }
     Ok(v["result"].clone())
@@ -351,7 +353,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
         // auth: HMAC(secret, "GET/realtime" + expires), computed fresh for every connection
         let expires = crate::now_ms() + 10_000;
         let sig = hmac_hex(&k.secret, &format!("GET/realtime{expires}"));
-        let spec = ws::Spec::new("bybit account", url)
+        let spec = ws::Spec::new("bybit account", url).account()
             .sub(json!({"op": "auth", "args": [k.key, expires, sig]}).to_string())
             .sub(json!({"op": "subscribe", "args": ["position.linear", "order.linear", "execution.linear", "wallet"]}).to_string())
             // its own request: an account without options must not fail the main subscription

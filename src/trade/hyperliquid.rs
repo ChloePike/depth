@@ -158,7 +158,7 @@ pub(super) async fn exchange(k: &Keys, action: &impl Serialize) -> Result<Value>
     let body = json!({"action": serde_json::to_value(action)?, "nonce": nonce, "signature": sig, "vaultAddress": null, "expiresAfter": expires});
     let url = format!("{}/exchange", api());
     ws::check_paused(&url)?;
-    let r = ws::http().post(&url).json(&body).send().await?;
+    let r = ws::trade_http().post(&url).json(&body).send().await?;
     let st = r.status().as_u16();
     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let text = r.text().await?;
@@ -361,7 +361,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
     let ex = Exchange::Hyperliquid;
     let Ok(u) = user(&k) else { return };
     loop {
-        let spec = ws::Spec::new("hyperliquid account", ws_url())
+        let spec = ws::Spec::new("hyperliquid account", ws_url()).account()
             .sub(json!({"method": "subscribe", "subscription": {"type": "clearinghouseState", "user": u, "dex": ""}}).to_string())
             .sub(json!({"method": "subscribe", "subscription": {"type": "orderUpdates", "user": u}}).to_string())
             .ping(std::time::Duration::from_secs(50), r#"{"method":"ping"}"#);

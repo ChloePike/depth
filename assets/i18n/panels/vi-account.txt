@@ -78,7 +78,6 @@ Limit = Limit
 Limit Close in Order Panel = Đóng Limit trong bảng đặt lệnh
 Liq. Price = Giá thanh lý
 Loading… = Đang tải…
-Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server. = Terminal giao dịch đa sàn chạy cục bộ. Chạy hoàn toàn trên máy Mac này: không relay, không máy chủ.
 macOS Keychain (depth) = Keychain của macOS (depth)
 Maker = Maker
 Margin = Ký quỹ

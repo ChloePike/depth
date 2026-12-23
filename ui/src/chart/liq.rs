@@ -75,7 +75,9 @@ impl LiqCache {
     fn get(&mut self, bars: &[Bar], tf: i64) -> Option<&LiqMap> {
         let last = bars.last()?;
         let key = (tf, bars.len(), last.t, last.vol.to_bits());
-        let stale = self.at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) || key.1 != self.key.1 || key.0 != self.key.0;
+        // a new bar or timeframe rebuilds now; the live bar alone every 5 s (a rebuild walks every bar on the UI thread,
+        // ~40 ms on a long 1m history, and one bar barely moves the levels)
+        let stale = self.at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) || key.1 != self.key.1 || key.0 != self.key.0;
         if key != self.key && (stale || self.map.is_none()) {
             self.key = key; self.map = liq_levels(bars); self.at = Some(std::time::Instant::now()); self.ver += 1;
         }
