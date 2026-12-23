@@ -26,8 +26,10 @@ const DAYS: i64 = 7;
 const KEEP: Duration = Duration::from_secs(600);
 
 const PUBLIC_URL: &str = "https://data.depth.mtf.exchange/dhf";
-/// A base's day is a few MB; past this the answer is not one.
+/// A busy base's day is ~17 MB (BTC, 2026-12-23), most 3-9; past this the answer is not one.
 const MAX_BUNDLE: usize = 64 << 20;
+/// A download ends when nothing arrives for this long, however long the whole takes (a BTC week: 111 MB).
+const STALL: Duration = Duration::from_secs(30);
 static PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Settings > General > Data sources: history from the public endpoint when no core server is set up (the app's default;
 /// tools leave it off).
@@ -270,10 +272,11 @@ async fn fetch_public(base: &str, from: i64, to: i64) -> anyhow::Result<Fetched>
 /// One day of `base`, through Settings > Proxy as any other request; empty when the endpoint has none.
 async fn public_day(base: &str, day: i64) -> anyhow::Result<Vec<u8>> {
     let date = crate::trade::okx::iso(day)[..10].replace('-', "");
-    let r = crate::ws::http().get(format!("{PUBLIC_URL}/{base}/{date}")).timeout(Duration::from_secs(60)).send().await?;
+    let get = crate::ws::http().get(format!("{PUBLIC_URL}/{base}/{date}")).timeout(Duration::from_secs(1800)).send();
+    let r = tokio::time::timeout(STALL, get).await.context("no answer")??;
     if r.status() == reqwest::StatusCode::NOT_FOUND { return Ok(vec![]) }
     let (mut r, mut b) = (r.error_for_status()?, vec![]);
-    while let Some(c) = r.chunk().await? {
+    while let Some(c) = tokio::time::timeout(STALL, r.chunk()).await.context("stalled")?? {
         if b.len() + c.len() > MAX_BUNDLE { anyhow::bail!("{date}: over {} MB", MAX_BUNDLE >> 20) }
         b.extend_from_slice(&c);
     }

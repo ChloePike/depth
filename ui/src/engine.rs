@@ -1076,9 +1076,11 @@ impl Engine {
                 // footprint, 2026-11-11) arrive with a later copy; `add_recorded` adds each minute once.
                 {
                     let (agg, base, ctx) = (agg.clone(), base.clone(), ctx.clone());
+                    // the public endpoint's copy is every venue's files (up to 17 MB): one more, late enough to cover the start
+                    let (rounds, gap) = if depth::relay::config().is_some() { (7, 300) } else { (2, 1200) };
                     tokio::spawn(async move {
-                        for round in 0..7 {
-                            if round > 0 { tokio::time::sleep(Duration::from_secs(300)).await; }
+                        for round in 0..rounds {
+                            if round > 0 { tokio::time::sleep(Duration::from_secs(gap)).await; }
                             let Some(t) = depth::server_hist::today(&base).await else { continue };
                             let mut a = agg.lock().unwrap();
                             for ((ex, m), h) in &t.venues { a.add_recorded(*ex, *m, h) }

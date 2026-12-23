@@ -254,7 +254,8 @@ confirmation, fees per venue) · API Keys · Hotkeys · Core Server · Scripts �
 
 **Chart history from the Depth server** (General, on by default): the past week of a coin's bars, order flow, book heatmap,
 liquidations and footprint in one download from a free public server, so the panes are not empty when Depth was closed.
-The server sees the coin's name and your IP address, no account, keys or orders; live data still comes from the exchanges.
+The past week is downloaded once per coin and UTC day (about 20 MB for a small coin, 110 MB for BTC), today's part
+when you open it and once more 20 minutes later. The server sees the coin's name and your IP address, no account, keys or orders; live data still comes from the exchanges.
 A coin it does not record, or a server that does not answer, falls back to the exchanges' own history. The request follows
 your proxy setting.
 

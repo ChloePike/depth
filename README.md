@@ -81,9 +81,10 @@ troubleshooting) is in **[docs/GUIDE.md](docs/GUIDE.md)** ([中文](docs/GUIDE.z
 
 `https://data.depth.mtf.exchange/dhf/<COIN>/<YYYYMMDD>` serves recorded chart history: today and the seven days before it,
 no key. Depth asks it for the coin you open, so it sees that coin's name and your IP address, and nothing else: no account,
-keys, positions or orders. Live data and trading go to the exchanges and never to it. It is rate-limited and comes without
-any promise of uptime: when it does not answer, Depth asks the exchanges. Turn it off in Settings → General → *Chart
-history from the Depth server*.
+keys, positions or orders. Live data and trading go to the exchanges and never to it. The past week of a coin is downloaded
+once per UTC day, from about 20 MB for a small coin to 110 MB for BTC, and today's part when you open it and once more
+20 minutes later. It is rate-limited and comes without any promise of uptime: when it does not answer, Depth asks the exchanges. Turn it off in
+Settings → General → *Chart history from the Depth server*.
 
 Relay mode (Settings → Core Server) is for people who run a core server of their own: it needs that server's address and a
 credential from its operator, and is off until both are set.
