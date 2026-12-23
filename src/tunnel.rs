@@ -1,4 +1,4 @@
-//! A20: trading and account traffic through the core server as an encrypted tunnel. A SOCKS5 listener on
+//! Trading and account traffic through the core server as an encrypted tunnel. A SOCKS5 listener on
 //! 127.0.0.1 (random port) is the proxy of `ws::trade_http` and of the account WebSockets. A small pool of
 //! authenticated relay WebSockets (`Request.tunnel_mux`) stays open, pinged and reconnected while the switch is on;
 //! each connection the listener accepts becomes one stream on the pool socket with the fewest streams (OPEN
@@ -183,7 +183,7 @@ async fn session(pool: &Pool, i: usize, url: &str, cred: &Credential) -> Result<
     match tokio::time::timeout(Duration::from_secs(15), ws.next()).await.context("the server did not open the mux in 15 s")? {
         Some(f) if f.opcode() == OpCode::Binary && f.payload().is_empty() => {}
         Some(f) => bail!("the server answered {:?} instead of opening the mux", f.opcode()),
-        None => bail!("the server refused the mux (bad credential, key revoked, or a server without the A20 mux)"),
+        None => bail!("the server refused the mux (bad credential, key revoked, or a server without the tunnel mux)"),
     }
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let conn = Arc::new(Conn { tx, streams: Mutex::default(), next: AtomicU32::new(1) });

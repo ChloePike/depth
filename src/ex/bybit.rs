@@ -111,7 +111,7 @@ fn on_option_text(t: &str, h: impl FnOnce(&Pub) -> bool) -> bool {
 }
 
 /// Parser state of one symbol, shared by the per-base and the full-market path. `l2`: the book's levels on the
-/// full-market path, where the Bbo is derived from the book (A31); the per-base path streams `orderbook.1` instead.
+/// full-market path, where the Bbo is derived from the book; the per-base path streams `orderbook.1` instead.
 struct SymState { sym: Arc<str>, book_u: i64, ticker: Ticker, resync: bool, l2: Option<crate::ex::L2> }
 impl SymState {
     fn new(sym: Arc<str>) -> Self { SymState { sym, book_u: 0, ticker: Ticker::default(), resync: false, l2: None } }
@@ -168,7 +168,7 @@ struct TickerMsg<'a> {
     #[serde(borrow)] funding_interval_hour: Option<&'a RawValue>,
     #[serde(borrow)] single_open_interest: Option<&'a RawValue>,
     #[serde(borrow)] single_open_interest_value: Option<&'a RawValue>,
-    // A29: the 24 h fields (prevPrice24h = the price 24 h ago; turnover24h in quote)
+    // the 24 h fields (prevPrice24h = the price 24 h ago; turnover24h in quote)
     #[serde(borrow)] last_price: Option<&'a RawValue>,
     #[serde(borrow)] prev_price24h: Option<&'a RawValue>,
     #[serde(borrow)] high_price24h: Option<&'a RawValue>,
@@ -237,7 +237,7 @@ fn on_pub(e: &Emit, s: &mut SymState, m: &Raw) -> bool {
             if let Some(r) = x { *f = raw(r) }
         }
         let t = s.ticker;
-        // A29: the venue's own 24 h ticker, on the ticks that moved one of its fields (the collector keeps the latest)
+        // the venue's own 24 h ticker, on the ticks that moved one of its fields (the collector keeps the latest)
         if d.last_price.is_some() || d.volume24h.is_some() || d.turnover24h.is_some() || d.prev_price24h.is_some() {
             e.send_arc(&s.sym, ts, Event::Ticker { last: t.last, open24h: t.open, high: t.high, low: t.low, vol: t.vol, quote_vol: t.turnover });
         }
@@ -493,9 +493,9 @@ fn series(it: impl Iterator<Item = (i64, f64)>) -> anyhow::Result<Vec<(i64, f64)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// subscribe `args` characters per connection (design 3.1; Bybit accepts ~21k, stay below)
+/// subscribe `args` characters per connection (Bybit accepts ~21k, stay below)
 const MAX_CHARS: usize = 15_000;
-/// topics per connection (design 3.1)
+/// topics per connection
 const MAX_TOPICS: usize = 600;
 const SPOT_KINDS: &[&str] = &["trade", "book", "bbo"];
 const LINEAR_KINDS: &[&str] = &["trade", "book", "bbo", "mark", "oi", "liq"];
@@ -527,7 +527,7 @@ fn instrument(market: Market, r: &Value) -> Option<Instrument> {
 }
 
 /// topics of one symbol; tier A books are orderbook.1000 plus the real-time orderbook.1 (its bbo: the 1000-level book
-/// pushes every 200-300 ms), the tail orderbook.200 (100 ms; its bbo is derived from it, A31)
+/// pushes every 200-300 ms), the tail orderbook.200 (100 ms; its bbo is derived from it)
 fn topics(market: Market, sym: &str, tier_a: bool) -> Vec<String> {
     let book = if tier_a { "orderbook.1000" } else { "orderbook.200" };
     let mut t = vec![format!("publicTrade.{sym}"), format!("{book}.{sym}")];
@@ -587,7 +587,7 @@ type SymList = Arc<std::sync::Mutex<Vec<Arc<str>>>>;
 struct Conn { name: Arc<str>, kinds: &'static [&'static str], chars: usize, up: Arc<AtomicBool>, syms: SymList, dyn_tx: tokio::sync::mpsc::UnboundedSender<String> }
 
 /// Adds one symbol to a live connection: the list first (a reconnect drains the channel and re-reads the list), then
-/// its subscribe messages, then an Up with the connection's whole list (A2) so the symbol's coverage starts now. Down sockets skip the
+/// its subscribe messages, then an Up with the connection's whole list so the symbol's coverage starts now. Down sockets skip the
 /// Up: the reconnect subscribes the list and reports it.
 fn append(market: Market, c: &mut Conn, sym: Arc<str>, tier_a: &TierA, conn_tx: &ConnTx) {
     c.chars += sym_cost(market, &sym);
@@ -596,7 +596,7 @@ fn append(market: Market, c: &mut Conn, sym: Arc<str>, tier_a: &TierA, conn_tx: 
     if c.up.load(Ordering::Relaxed) { let _ = conn_tx.send(ConnEvent::Up { name: c.name.clone(), symbols: c.syms.lock().unwrap().clone().into(), kinds: c.kinds, recv: now_ms() }); }
 }
 
-/// One symbol out of its connection (A22): out of the list first (a reconnect re-reads it), unsubscribed from both
+/// One symbol out of its connection: out of the list first (a reconnect re-reads it), unsubscribed from both
 /// tiers' topics, then the connection's Up without it so its coverage ends now.
 fn drop_symbol(market: Market, conns: &mut [Conn], sym: &Arc<str>, conn_tx: &ConnTx) {
     let Some(c) = conns.iter_mut().find(|c| c.syms.lock().unwrap().contains(sym)) else { return };
@@ -609,7 +609,7 @@ fn drop_symbol(market: Market, conns: &mut [Conn], sym: &Arc<str>, conn_tx: &Con
 }
 
 /// One paced, multiplexed public connection. `syms` is its source of truth (read by `dynamic.current` at every
-/// (re)connect, tier A re-read there too); additions push to it and send on `dyn_tx` (A3).
+/// (re)connect, tier A re-read there too); additions push to it and send on `dyn_tx`.
 fn open(market: Market, i: usize, syms: Vec<Arc<str>>, tier_a: TierA, e: Emit, conn_tx: ConnTx) -> (Conn, JoinHandle<()>) {
     let (kind, kinds) = if market == Market::Perp { ("linear", LINEAR_KINDS) } else { ("spot", SPOT_KINDS) };
     let name: Arc<str> = format!("bybit {kind} {i}").into();
@@ -646,7 +646,7 @@ fn open(market: Market, i: usize, syms: Vec<Arc<str>>, tier_a: TierA, e: Emit, c
     (Conn { name, kinds, chars, up: up_flag, syms, dyn_tx }, task)
 }
 
-/// Routes one frame to its symbol's state. A book `u` gap resubscribes that one book topic (A4): the socket stays up
+/// Routes one frame to its symbol's state. A book `u` gap resubscribes that one book topic: the socket stays up
 /// and Bybit answers the subscribe with a fresh snapshot.
 /// ponytail: ConnEvent::Gap is never sent (Tx is unbounded, a send cannot fail); a topic of an unknown symbol is dropped silently.
 fn on_frame(e: &Emit, st: &mut HashMap<Arc<str>, SymState>, syms: &std::sync::Mutex<Vec<Arc<str>>>, v: &Raw, dyn_tx: &tokio::sync::mpsc::UnboundedSender<String>) {
@@ -660,7 +660,7 @@ fn on_frame(e: &Emit, st: &mut HashMap<Arc<str>, SymState>, syms: &std::sync::Mu
     let s = st.get_mut(sym).unwrap();
     if !on_pub(e, s, v) {
         eprintln!("[bybit] book sequence gap, resubscribing {topic}");
-        // ponytail: if Bybit rejects the resubscribe the book stays frozen until the socket reconnects (no retry timer; the section 9 stale rule is the net)
+        // ponytail: if Bybit rejects the resubscribe the book stays frozen until the socket reconnects (no retry timer)
         s.resync = true;
         for op in ["unsubscribe", "subscribe"] { let _ = dyn_tx.send(serde_json::json!({"op": op, "args": [topic]}).to_string()); }
     }
@@ -683,7 +683,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
     // ponytail: connections opened by an addition are detached from Handle.tasks (the server never aborts them; the probe never adds)
     tasks.push(tokio::spawn(async move {
         loop {
-            // a queued removal goes first: remove + add of one symbol is a re-subscribe (A22)
+            // a queued removal goes first: remove + add of one symbol is a re-subscribe
             let new = tokio::select! {
                 biased;
                 Some(gone) = rm_rx.recv() => { for s in gone { drop_symbol(market, &mut conns, &s, &conn_tx) } continue }
@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(books().iter().map(|x| x.1).collect::<Vec<_>>(), [true, false]);
     }
 
-    /// A31: on a full-market socket a tail book's snapshot and every delta that moves its top emit a Bbo (captured
+    /// on a full-market socket a tail book's snapshot and every delta that moves its top emit a Bbo (captured
     /// shape); a tier-A orderbook.1000 emits none (its orderbook.1 does); the per-base state (`SymState::new`) emits
     /// none from the book and reads `orderbook.1`
     #[test]
@@ -901,7 +901,7 @@ mod tests {
         assert_eq!(syms.lock().unwrap().len(), 3);
     }
 
-    /// A22: a removal leaves the list, unsubscribes both tiers' topics, re-announces without the symbol.
+    /// a removal leaves the list, unsubscribes both tiers' topics, re-announces without the symbol.
     #[test]
     fn drop_symbol_unsubscribes_and_reports_up() {
         let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel();

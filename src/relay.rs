@@ -1,8 +1,8 @@
-//! Relay mode: one signed `Request` to the user's own Depth core server over a WebSocket (A14: `wss://` through
+//! Relay mode: one signed `Request` to the user's own Depth core server over a WebSocket (`wss://` through
 //! Cloudflare, or `ws://127.0.0.1` on this machine); its frames -> `depth_proto` Records -> `Msg` into the same `Tx`
 //! the connectors feed, so `Agg` cannot tell the two apart. The endpoint is the user's (Settings), the credential lives
 //! in the Keychain item `relay-credential`; nothing about any server is in this source.
-//! History still comes from the venues' REST (`ex::history`) until the server serves it. A26: a session outlives a
+//! History still comes from the venues' REST (`ex::history`) until the server serves it. A session outlives a
 //! base switch: the engine sends the new `Target` down a `watch`, the session resubscribes on its socket (an unsigned
 //! filter-only Request), the server answers `Resubscribed`, the new topics' handoff and `ReplayDone`; a server without
 //! `Hello.resub` gets today's reconnect instead.
@@ -25,7 +25,7 @@ use yawc::{Options, WebSocket, frame::{Frame as WsFrame, OpCode}};
 
 use crate::{Event, Exchange, LsKind, Market, Msg, Side, Tx};
 
-/// Keychain item of the credential `depth-core-server key issue` prints (A14).
+/// Keychain item of the credential `depth-core-server key issue` prints.
 pub const CREDENTIAL_ITEM: &str = "relay-credential";
 
 /// What Settings holds: `wss://host[/path]` (a bare host means wss://) or `ws://127.0.0.1:port` (this machine only).
@@ -54,7 +54,7 @@ pub fn set_credential(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// A user key (A14): the encoded `Cert` the operator's root key signed, that signature, and the user's own Ed25519
+/// A user key: the encoded `Cert` the operator's root key signed, that signature, and the user's own Ed25519
 /// key (PKCS#8). One paste-able line: `<cert>.<cert_sig>.<pkcs8>`, each base64url without padding.
 pub struct Credential { pub key_id: String, pub user: String, pub expires_ms: i64, cert: Vec<u8>, cert_sig: Vec<u8>, key: Ed25519KeyPair }
 
@@ -75,7 +75,7 @@ impl Credential {
     pub fn sign(&self, ts_ms: i64, nonce: &[u8]) -> Vec<u8> { self.key.sign(signed_text(&self.key_id, ts_ms, nonce).as_bytes()).as_ref().to_vec() }
 }
 
-/// The bytes a Request signs (A10 text, A14 Ed25519): "<key_id>\n<ts_ms>\n<hex(nonce)>".
+/// The bytes a Request signs: "<key_id>\n<ts_ms>\n<hex(nonce)>".
 pub fn signed_text(key_id: &str, ts_ms: i64, nonce: &[u8]) -> String { format!("{key_id}\n{ts_ms}\n{}", hex::encode(nonce)) }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,26 +100,26 @@ pub struct Status {
     pub messages: u64,
     pub epoch: u32,
     pub error: Option<String>,
-    /// A26: the server takes resubscribes on the socket (Hello.resub)
+    /// the server takes resubscribes on the socket (Hello.resub)
     pub resub: bool,
-    /// A26: base switches done on open sockets
+    /// base switches done on open sockets
     pub switches: u64,
-    /// A29: the server's latest market snapshot per (venue, market) it streams: (local ms received, rows with their
+    /// the server's latest market snapshot per (venue, market) it streams: (local ms received, rows with their
     /// names from the Hello dictionary). The picker (`all_tickers`) and the Hunter scanner read these instead of REST.
     pub tickers: HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>,
-    /// A40: the server's latest Earn scan (local ms received), asked for on the first session of a `run`
+    /// the server's latest Earn scan (local ms received), asked for on the first session of a `run`
     pub earn: Option<(i64, depth_proto::Earn)>,
-    /// A41: the server's X25519 key from its Hello (empty: an older server, no key hosting)
+    /// the server's X25519 key from its Hello (empty: an older server, no key hosting)
     pub seal_pub: Vec<u8>,
-    /// A41: KeyAcks of a keys socket, in order
+    /// KeyAcks of a keys socket, in order
     pub key_acks: Vec<depth_proto::KeyAck>,
 }
 
-/// A29: one `Tickers` row with its symbol resolved.
+/// One `Tickers` row with its symbol resolved.
 #[derive(Clone, Debug)]
 pub struct ServerTicker { pub symbol: Arc<str>, pub base: Arc<str>, pub quote: Arc<str>, pub row: depth_proto::TickerRow }
 
-/// A26: what a running `run` streams and where it delivers; the engine sends a new one on a base switch (its `tx` and
+/// What a running `run` streams and where it delivers; the engine sends a new one on a base switch (its `tx` and
 /// `rt` are the new engine's: the direct connectors of what the relay lacks spawn there and die with it), and every
 /// session resubscribes on its socket instead of reconnecting.
 #[derive(Clone, Debug)]
@@ -157,14 +157,14 @@ pub fn request(cred: &Credential, base: &str, markets: &[Market], exchanges: &[E
 /// base "*" (or empty): the full market of the request's venues and markets.
 fn bases(base: &str) -> Vec<String> { if base.is_empty() || base == "*" { vec![] } else { vec![base.to_uppercase()] } }
 
-/// A26: the unsigned resubscribe riding an authenticated socket: `req`'s venues and markets, the target's base and replay.
+/// The unsigned resubscribe riding an authenticated socket: `req`'s venues and markets, the target's base and replay.
 fn resubscribe(req: &Request, t: &Target) -> Request {
     Request { exchanges: req.exchanges.clone(), markets: req.markets.clone(), bases: bases(&t.base), from_ms: t.from_ms, live: true, ..Default::default() }
 }
 
-/// A13: the links of the server's built history days of `base` (symbol-days starting in [from, to)) on these venues
-/// and markets, the symbol each (venue, market) streams, and (A15) the base-days (market, day, url): a Request without
-/// live data or replay, read up to its ReplayDone. A34: the socket stays open (the server answers more links requests
+/// The links of the server's built history days of `base` (symbol-days starting in [from, to)) on these venues
+/// and markets, the symbol each (venue, market) streams, and the base-days (market, day, url): a Request without
+/// live data or replay, read up to its ReplayDone. The socket stays open (the server answers more links requests
 /// on it until 60 s idle), so a fetch after the first costs one round trip, not a WebSocket to the edge (2.5 s from a
 /// far one, 2026-11-04); a socket that failed or was closed is replaced once.
 #[allow(clippy::type_complexity)]
@@ -235,17 +235,17 @@ pub async fn replay_heat(cfg: &Config, cred: &Credential, base: &str, markets: &
     Ok(out)
 }
 
-/// A20: a signed Request opening a byte tunnel to `to` ("host:443"), nothing else asked.
+/// A signed Request opening a byte tunnel to `to` ("host:443"), nothing else asked.
 pub fn tunnel_request(cred: &Credential, to: &str) -> Result<Request> {
     Ok(Request { tunnel: to.into(), live: false, bases: vec![], ..request(cred, "", &[], &[], None)? })
 }
 
-/// A20 mux: a signed Request making the session a mux of tunnel streams (`tunnel::Pool`), nothing else asked.
+/// A signed Request making the session a mux of tunnel streams (`tunnel::Pool`), nothing else asked.
 pub fn mux_request(cred: &Credential) -> Result<Request> {
     Ok(Request { tunnel_mux: true, live: false, bases: vec![], ..request(cred, "", &[], &[], None)? })
 }
 
-// ---------------------------------------------------------------- A41: hosted venue keys
+// ---------------------------------------------------------------- hosted venue keys
 
 /// Domain separation of the sealing key derivation.
 const SEAL_LABEL: &[u8] = b"depth A41 key seal v1";
@@ -305,7 +305,7 @@ pub fn open_key(secret: &[u8], public: &[u8], sealed: &[u8]) -> Result<crate::tr
     Ok(crate::trade::Keys { key: s("key").context("no key")?, secret: s("secret").context("no secret")?, extra: s("extra"), demo: false })
 }
 
-/// A41: a keys socket. `ops` = (venue, Some(key) to host / None to delete); empty = only list. Returns the venues the
+/// A keys socket. `ops` = (venue, Some(key) to host / None to delete); empty = only list. Returns the venues the
 /// server holds keys of (after the ops) and one KeyAck per op, in order. The keys are sealed to the server's Hello key.
 pub async fn keys(cfg: &Config, cred: &Credential, ops: &[(Exchange, Option<crate::trade::Keys>)]) -> Result<(Vec<Exchange>, Vec<depth_proto::KeyAck>)> {
     let req = Request { keys: true, live: false, bases: vec![], ..request(cred, "", &[], &[], None)? };
@@ -365,7 +365,7 @@ pub async fn connect(endpoint: &str) -> Result<yawc::TcpWebSocket> {
 
 pub(crate) const MARKETS: [Market; 4] = [Market::Spot, Market::Margin, Market::Perp, Market::Option];
 
-/// The quotes direct mode maps `BASE/USDT` to (CLAUDE.md quote mapping), best first.
+/// The quotes direct mode maps `BASE/USDT` to, best first.
 fn quotes(ex: Exchange) -> &'static [&'static str] {
     match ex {
         Exchange::Coinbase | Exchange::Kraken | Exchange::Bitstamp => &["USD", "USDT", "USDC"],
@@ -395,7 +395,7 @@ fn resting(v: &[depth_proto::Resting]) -> Vec<crate::l3::Resting> {
 }
 
 /// The inverse of the server's `convert::ev`: a market record -> `Msg`, plus the server's own series of the symbol
-/// (A5 Bar, A15 Flow / Heat / Liqs / Algo, HIST Funding: `Agg` takes a closed minute's record over its own sum).
+/// (Bar, Flow, Heat, Liqs, Algo, HIST Funding: `Agg` takes a closed minute's record over its own sum).
 /// None for the dictionary, control, and what the app has no view for: Micro (no spread / depth pane); the per-base
 /// records go through `to_base_msg`.
 pub fn to_msg(r: &Record, ex: Exchange, market: Market, symbol: &Arc<str>) -> Option<Msg> {
@@ -460,18 +460,18 @@ pub struct Decoder {
     base: String,
     /// the request's venues / markets (proto indices; empty = all): Hello's dictionary covers the whole server
     want: (Vec<i32>, Vec<i32>),
-    /// the Hello's whole dictionary, kept for the next base (A26: `switch` picks from it without a round trip)
+    /// the Hello's whole dictionary, kept for the next base (`switch` picks from it without a round trip)
     all: Vec<depth_proto::Symbol>,
-    /// id -> index in `all` (A29: Tickers rows name ids of every symbol, not just the picked base's)
+    /// id -> index in `all` (Tickers rows name ids of every symbol, not just the picked base's)
     by_id: HashMap<u32, usize>,
     /// id -> the picked symbol of its (venue, market); every other id of a topic is skipped
     dict: HashMap<u32, (Exchange, Market, Arc<str>)>,
     /// last (epoch, seq) per topic
     last: HashMap<u16, (u32, u32)>,
     live: bool,
-    /// A13: the HistoryFile links of picked symbols (a request with files_from_ms): (venue, market, symbol, day, url)
+    /// the HistoryFile links of picked symbols (a request with files_from_ms): (venue, market, symbol, day, url)
     pub files: Vec<(Exchange, Market, Arc<str>, i64, String)>,
-    /// A15: the base-day links (`history/base/...`, sym 0, Record.market): (market, day, url)
+    /// the base-day links (`history/base/...`, sym 0, Record.market): (market, day, url)
     pub base_files: Vec<(Market, i64, String)>,
 }
 
@@ -497,7 +497,7 @@ impl Decoder {
         st.venues.dedup();
     }
 
-    /// A26: the next base, picked from the Hello's dictionary. Records of the old base stop here at once (a frame of a
+    /// the next base, picked from the Hello's dictionary. Records of the old base stop here at once (a frame of a
     /// shared topic may carry both); the seq state changes only where the server's `Resubscribed` says so.
     pub fn switch(&mut self, base: &str, st: &mut Status) {
         self.base = base.to_uppercase();
@@ -555,7 +555,7 @@ impl Decoder {
                 (st.epoch, st.state, st.resub) = (hi.epoch, State::Replaying, hi.resub);
                 st.seal_pub = hi.seal_pub.clone();
             }
-            // A26: the added topics' handoff follows and restarts their seq at its cut; a gone topic sends nothing more
+            // the added topics' handoff follows and restarts their seq at its cut; a gone topic sends nothing more
             Some(Ev::Resub(x)) => for t in x.added.iter().chain(&x.gone) { self.last.remove(&(*t as u16)); },
             Some(Ev::ReplayDoneV2(d)) => {
                 for c in &d.cuts {
@@ -572,7 +572,7 @@ impl Decoder {
             } else if r.sym == 0 && f.url.contains("/history/base/") && r.base.eq_ignore_ascii_case(&self.base) && let Some(&m) = MARKETS.get(r.market as usize) {
                 self.base_files.push((m, f.day, f.url.clone()));
             },
-            // A29: the venue-market's snapshot replaces the last one; rows of ids the Hello did not name are dropped
+            // the venue-market's snapshot replaces the last one; rows of ids the Hello did not name are dropped
             Some(Ev::Tickers(t)) => if let (Some(ex), Some(m)) = (Exchange::ALL.get(r.ex as usize), MARKETS.get(r.market as usize)) {
                 let rows = t.rows.iter().filter_map(|row| {
                     let s = &self.all[*self.by_id.get(&row.sym)?];
@@ -601,7 +601,7 @@ impl Decoder {
 /// The connectors `run`'s `direct` started for a target, per (venue, market): a later Hello that covers one stops it.
 pub type Direct = Vec<(Exchange, Market, tokio::task::JoinHandle<()>)>;
 
-/// What the session hands its decoder thread: a message's bytes, or the next target (A26).
+/// What the session hands its decoder thread: a message's bytes, or the next target.
 enum In { Data(bytes::Bytes), Switch(Target) }
 
 /// Sends `req` (one binary message, no length prefix) and streams until the socket closes or the engine drops the
@@ -610,7 +610,7 @@ enum In { Data(bytes::Bytes), Switch(Target) }
 /// `on_up` gets the (venue, market)s the server covers for the target, at the Hello and after every switch (an empty
 /// list at the Hello ends the session there). A seq gap or a server Gap ends it too: a book cannot be repaired from
 /// inside the stream. Auth failures look like an immediate close: the server answers a bad credential with zero
-/// messages. A26: a changed `target` becomes an unsigned resubscribe on this socket; on a server whose Hello lacks
+/// messages. A changed `target` becomes an unsigned resubscribe on this socket; on a server whose Hello lacks
 /// `resub` the session ends with Ok(true) and the caller reconnects with the new target.
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocket<S>, req: &Request, target: &mut watch::Receiver<Target>, status: &Arc<Mutex<Status>>,
     mut on_up: impl FnMut(&Target, &[(Exchange, Market)])) -> Result<bool> {
@@ -641,7 +641,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocket<S>, re
             if !up && matches!(d.state, State::Replaying | State::Live) { up = true; let _ = utx.send((cur.clone(), d.venues)); }
             // blocking_send: a slow consumer slows the socket, and the server's per-client queue (8 MB, then a counted
             // Gap) absorbs it; a replay is never dropped here. A closed tx is an engine that restarted: its switch
-            // follows (A26) and nothing wants these records meanwhile
+            // follows and nothing wants these records meanwhile
             for m in out.drain(..) { if cur.tx.blocking_send(m).is_err() { break } }
         }
         Ok(())
@@ -672,7 +672,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocket<S>, re
                 }
                 if ptx.send(In::Switch(t)).await.is_err() { break Ok(false) }
             }
-            // the server pings an idle session every 20 s (A14: Cloudflare cuts idle sockets at ~100 s); yawc answers
+            // the server pings an idle session every 20 s (Cloudflare cuts idle sockets at ~100 s); yawc answers
             f = tokio::time::timeout(Duration::from_secs(60), ws.next_frame()) => match f {
                 Err(_) => break Err(anyhow!("the server sent nothing for 60 s")),
                 Ok(Ok(f)) if f.opcode() == OpCode::Binary => if ptx.send(In::Data(f.into_payload())).await.is_err() { break Ok(false) },
@@ -687,12 +687,12 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocket<S>, re
     r
 }
 
-/// Relay sessions in parallel (A14): `exchanges` split into `sessions` groups (0 = one per venue, the server's shards),
+/// Relay sessions in parallel: `exchanges` split into `sessions` groups (0 = one per venue, the server's shards),
 /// each its own signed Request, Hello, replay, ReplayDone, live and per-topic seq checks. `direct` gets, for a target,
 /// every (venue, market) the relay will not deliver for it: what a Hello (or a switch's coverage) does not cover, a
 /// whole group that fails before its first Hello, and a group's venues when its restart does. A session that ends after
 /// its Hello (seq gap, server Gap, a dropped socket) restarts alone, live only (the server's book snapshots rebuild its
-/// books). A26: the sessions follow `target` (base switches) on their open sockets. Ok when the `target` sender is gone.
+/// books). The sessions follow `target` (base switches) on their open sockets. Ok when the `target` sender is gone.
 /// ponytail: restarts every second without a limit, and the minutes a restart misses stay missing (no replay)
 #[allow(clippy::too_many_arguments)]
 pub async fn run(cfg: &Config, cred: &Credential, markets: &[Market], exchanges: &[Exchange], sessions: usize, target: watch::Receiver<Target>,
@@ -744,7 +744,7 @@ async fn group(url: &str, cred: &Credential, markets: &[Market], g: &[Exchange],
         }.await;
         let e = match r {
             Ok(false) => return Ok(()),
-            // A26 fallback: an older server, the new target needs a connection of its own
+            // an older server, the new target needs a connection of its own
             Ok(true) => { replay = true; continue }
             Err(e) => e,
         };
@@ -766,8 +766,8 @@ pub(crate) mod tests {
     use depth_proto as p;
     use depth_proto::frame::Framer;
 
-    /// A14 test vector: fixed keys, so every signature is fixed (Ed25519 is deterministic). The server's
-    /// `serve::tests::credential_vector` checks the same credential with its own verifier.
+    /// Test vector: fixed keys, so every signature is fixed (Ed25519 is deterministic). A server's
+    /// verifier must accept the same credential.
     pub fn vector() -> (Vec<u8>, Credential) {
         let root = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let user = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
@@ -839,7 +839,7 @@ pub(crate) mod tests {
         assert_eq!(m(Ev::Ls(p::LongShort { kind: 2, ratio: 1.2, long_pct: None })).unwrap(), "LongShort { kind: TopPositions, ratio: 1.2, long_pct: None }");
         assert!(m(Ev::Ls(p::LongShort { kind: 9, ratio: 1.0, long_pct: None })).is_none());
         assert!(m(Ev::Dict(p::Symbol::default())).is_none());
-        // A15: the server's minute series the app shows; the ones it has no place for stay out
+        // the server's minute series the app shows; the ones it has no place for stay out
         assert_eq!(m(Ev::Flow(p::Flow { add_bid: 1.0, add_ask: 2.0, rm_bid: 3.0, rm_ask: 4.0, ofi: -0.5 })).unwrap(),
             "Flow { flow: Flow { add_bid: 1.0, add_ask: 2.0, rm_bid: 3.0, rm_ask: 4.0, ofi: -0.5 } }");
         assert_eq!(m(Ev::Heat(p::Heat { bin: 0.5, lo: 10, qty: vec![1.0, 0.0, 2.5] })).unwrap(), "Heat { bin: 0.5, lo: 10, qty: [1.0, 0.0, 2.5] }");
@@ -903,7 +903,7 @@ pub(crate) mod tests {
         assert!(d.dict.is_empty());
     }
 
-    /// A41: what seal_key seals only the server's key opens, intact; a tampered byte or another key fails.
+    /// what seal_key seals only the server's key opens, intact; a tampered byte or another key fails.
     #[test]
     fn sealed_keys_open_only_on_the_server() {
         let (secret, public) = new_seal_key().unwrap();
@@ -920,7 +920,7 @@ pub(crate) mod tests {
         assert!(open_key(&other, &public, &sealed).is_err());
     }
 
-    /// A29: a CONTROL `Tickers` of a venue-market lands in `Status.tickers` with every row named from the Hello (not just
+    /// a CONTROL `Tickers` of a venue-market lands in `Status.tickers` with every row named from the Hello (not just
     /// the picked base), the newest snapshot replacing the last; an id the Hello lacks is dropped; a per-symbol
     /// `Ticker` record of the base comes out as `Event::Ticker`.
     #[test]
@@ -946,7 +946,7 @@ pub(crate) mod tests {
         assert!(matches!(out[0].ev, Event::Ticker { last, open24h, .. } if last == 101.0 && open24h == 90.0));
     }
 
-    /// A26: BTC -> ETH -> BTC on one decoder. The shared topic's seq runs on unbroken while its ETH records (skipped
+    /// BTC -> ETH -> BTC on one decoder. The shared topic's seq runs on unbroken while its ETH records (skipped
     /// before) come out and its BTC records stop; the added topic starts at the server's cut, the gone topic is
     /// forgotten so its old seq is no error when it comes back; the state stays Live.
     #[test]

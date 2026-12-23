@@ -1,4 +1,4 @@
-//! Frames (design 5.3, A7): a 48-byte little-endian header, then one zstd frame of varint-length-delimited `Record`s.
+//! Frames: a 48-byte little-endian header, then one zstd frame of varint-length-delimited `Record`s.
 //! The same bytes sit in the hot ring, in segment files, on the wire and in R2.
 //!
 //! | off | size | field      |                                              |

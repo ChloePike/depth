@@ -29,7 +29,7 @@ const PER_CONN: usize = 256;
 const TOP: usize = 50;
 /// `Orders` at most this often per market (ms)
 const ORDERS_EVERY: i64 = 1000;
-/// `ORDERS_EVERY` stretched by the governor's allowance for order-level extras (A18); none while the breaker is open
+/// `ORDERS_EVERY` stretched by the governor's allowance for order-level extras; none while the breaker is open
 fn orders_every(ex: Exchange) -> i64 { let a = crate::budget::allowance(ex); if a > 0.0 { (ORDERS_EVERY as f64 / a) as i64 } else { i64::MAX / 2 } }
 const KINDS: &[&str] = &["trade", "book", "bbo", "orders", "orderfill"];
 

@@ -1,4 +1,4 @@
-//! History files (A13, A15), columnar, all little-endian, each `magic` then zstd of its body. A series (`Cols`) is
+//! History files, columnar, all little-endian, each `magic` then zstd of its body. A series (`Cols`) is
 //! `n` (u32), n stamps (i64 ms, delta-coded: each the difference to the one before, the first to 0), then its columns
 //! (n f64 each, byte-shuffled: every value's byte 0, then every byte 1, ... byte 7). A missing optional value is NaN;
 //! flags are 1 / 0; counts and ms stamps in columns are exact as f64. A string is u32 length + UTF-8.
@@ -18,7 +18,7 @@
 //!   heat    per minute: bin, lo, qty[k] = mean resting base qty of bin (lo + k) * bin over the minute (the max before 2026-11-03)
 //! Trades `DHT1` (`Trades`, .../<symbol>_<id>.trades.dhf): day, the Symbol, one series t = exchange ts (stable in
 //! receive order within a ms); px, qty (base units), buy (1 = the aggressor bought).
-//! Footprint `DHP1` (`Footprint`, .../<symbol>_<id>.fp.dhf, A33): day, the Symbol, one series t = minute open (rows
+//! Footprint `DHP1` (`Footprint`, .../<symbol>_<id>.fp.dhf): day, the Symbol, one series t = minute open (rows
 //! of a minute by price); px (the price bin, bin = nice(the day's first price x 1e-4) as the app's own), buy, sell (base
 //! units the aggressors bought / sold in that bin).
 //! Base-day `DHB1` (`BaseDay`, history/base/<market>/<YYYYMMDD>/<BASE>.dhf): day, market (i32, proto Market), base,
@@ -229,7 +229,7 @@ impl Trades {
     }
 }
 
-/// A symbol-day's traded volume per minute and price bin (A33): the footprint chart's history.
+/// A symbol-day's traded volume per minute and price bin: the footprint chart's history.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Footprint { pub day: i64, pub symbol: Symbol, pub rows: Cols<3> }
 

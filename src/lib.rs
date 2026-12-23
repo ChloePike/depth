@@ -85,13 +85,13 @@ pub enum Event {
     Orders { bids: Vec<l3::Resting>, asks: Vec<l3::Resting> },
     /// a trade against the resting order `id` (its maker side)
     OrderFill { id: u64, qty: f64 },
-    /// A29: the venue's own 24 h ticker as its ticker stream pushes it (Binance !miniTicker@arr, Bybit tickers, Bitget
+    /// the venue's own 24 h ticker as its ticker stream pushes it (Binance !miniTicker@arr, Bybit tickers, Bitget
     /// ticker, Gate futures.tickers, Lighter market_stats, Hyperliquid activeAssetCtx): last trade, the price 24 h ago
     /// (`open24h`; 0 = not given, Gate gives a change % the connector turns back into it), 24 h high / low, 24 h volume in
     /// base units and in quote. NaN / 0 where the venue says nothing. Mark / OI stay their own events. The collector
     /// folds it into its `Tickers` snapshot; `Agg` ignores it (the app's own numbers come from trades).
     Ticker { last: f64, open24h: f64, high: f64, low: f64, vol: f64, quote_vol: f64 },
-    // ---- relay mode only: the core server's recorded series (A5, A15, A16), never from a connector. A per-minute
+    // ---- relay mode only: the core server's recorded series, never from a connector. A per-minute
     // record (ts = the minute's open) replaces what the app summed from the relayed stream for that closed minute
     // (`Agg::on`); the forming minute stays the app's own.
     /// the server's closed trade-only 1 m bar of the symbol
@@ -106,9 +106,9 @@ pub enum Event {
     Liqs { ts: Vec<i64>, px: Vec<f64>, qty: Vec<f64>, buy: Vec<bool> },
     /// an execution algo seen in the symbol's prints / book (ts = detection)
     Algo(algoscan::AlgoHist),
-    /// per base (A15; `Msg.ex` is a placeholder, `Msg.symbol` the base): option stats of the minute
+    /// per base (`Msg.ex` is a placeholder, `Msg.symbol` the base): option stats of the minute
     OptStat { iv30: Option<f64>, rr25: Option<f64> },
-    /// per base (A16; `Msg.ex` a placeholder): a fitted-rule signal the server fired
+    /// per base (`Msg.ex` a placeholder): a fitted-rule signal the server fired
     Signal { kind: String, severity: u8, dir: i8, title: String, detail: String },
 }
 
@@ -186,7 +186,7 @@ pub struct History {
     /// execution algos detected (slicers, icebergs), by detection time
     #[serde(default)]
     pub algo: Vec<algoscan::AlgoHist>,
-    /// (minute open, price bin, buy, sell in base units): traded volume per minute and price (A33, the footprint chart)
+    /// (minute open, price bin, buy, sell in base units): traded volume per minute and price (the footprint chart)
     #[serde(default)]
     pub fp: Vec<(i64, f64, f64, f64)>,
 }
@@ -266,7 +266,7 @@ pub struct Instrument {
     pub listed_ms: Option<i64>,
 }
 
-/// A dated (delivery) future's mark, from `ex::futures` (the core server's term structure, A17).
+/// A dated (delivery) future's mark, from `ex::futures` (the core server's term structure).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dated { pub ex: Exchange, pub base: String, pub symbol: String, pub expiry_ms: i64, pub mark: f64 }
 
@@ -288,7 +288,7 @@ pub type TierA = Arc<std::sync::RwLock<std::collections::HashSet<Arc<str>>>>;
 pub struct Handle {
     /// hourly additions; the connector appends them to the last connection with capacity, else opens a new paced one
     pub add: tokio::sync::mpsc::UnboundedSender<Vec<Instrument>>,
-    /// removals (the core server's rebalancing, A22): unsubscribed, dropped from their connection's list, the
+    /// removals (the core server's rebalancing): unsubscribed, dropped from their connection's list, the
     /// connection's Up re-announced without them. A connector handles a queued removal before a queued addition, so
     /// remove + add of one symbol re-subscribes it (with the tier A in force then). None: this venue cannot remove yet
     pub remove: Option<tokio::sync::mpsc::UnboundedSender<Vec<Arc<str>>>>,
@@ -299,7 +299,7 @@ impl Handle {
     pub fn empty() -> Self { Handle { add: tokio::sync::mpsc::unbounded_channel().0, remove: None, tasks: vec![] } }
 }
 
-/// One side of a book as a sorted array with the best level last (A37): bids by ascending price, asks by descending.
+/// One side of a book as a sorted array with the best level last: bids by ascending price, asks by descending.
 /// Updates land near the touch, so an insert or a removal moves a few levels at the end; the touch is the last element
 /// and a band toward the touch is a suffix found by binary search. Was a BTreeMap: its nodes and pointer walks were
 /// most of the core server's flow and book time (apply_flow, near_edges, range: ~10% of its live thread, 2026-11-04),
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(b.depth(), (1, 0));
     }
 
-    /// A37: the sorted sides read as the tree did: unsorted snapshots, a repeated price (the last wins), zero sizes,
+    /// the sorted sides read as the tree did: unsorted snapshots, a repeated price (the last wins), zero sizes,
     /// removals, exact-price lookups, `within` bounds inclusive on both sides
     #[test]
     fn book_sides_sorted_best_last() {

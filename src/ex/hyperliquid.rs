@@ -161,7 +161,7 @@ impl CountDiff {
 
 /// Inferred L3 from the public l2Book: the top 20 levels with order counts, a full snapshot every
 /// few seconds (the UI gateway's faster deltas carry no counts). Started with the book view.
-/// What an L3 feed follows (A26-like): the base on screen and the engine (its Tx) that takes its records. A base
+/// What an L3 feed follows: the base on screen and the engine (its Tx) that takes its records. A base
 /// switch changes it and the feed swaps its subscription on the open socket instead of reconnecting.
 pub type L3Target = tokio::sync::watch::Receiver<(String, Tx)>;
 
@@ -469,7 +469,7 @@ async fn history_inner(sub: &Sub, tf: u32, bars: usize, until: Option<i64>, with
 }
 
 
-// ---- full market (design phase 3e): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// The documented host (its limits are per IP: 10 connections, 1,000 subscriptions, 2,000 messages a minute); the
 /// per-base path keeps the UI gateway
@@ -479,7 +479,7 @@ type Table = Arc<RwLock<HashSet<Arc<str>>>>;
 /// one connection's coins: what `dynamic` subscribes at every (re)connect, so additions append here AND are sent
 type List = Arc<Mutex<Vec<Arc<str>>>>;
 /// Subscriptions per socket: one subscribe message each, SEND_GAP apart, nothing read meanwhile (ws.rs), so a socket
-/// is Up 40 s after it connects; perps 343 coins x 2 -> 4 sockets (design 3.1: 4 x 200).
+/// is Up 40 s after it connects; perps 343 coins x 2 -> 4 sockets (4 x 200).
 const SUBS_PER_CONN: usize = 200;
 /// 4 sockets sending at once (the connect bucket's burst) = 20 messages/s; the whole universe is ~800 messages, under
 /// the 2,000 a minute even when every socket reconnects together
@@ -515,7 +515,7 @@ pub async fn instruments(market: Market) -> anyhow::Result<Vec<Instrument>> {
     }
 }
 
-/// 24 h notional volume (USD) and mark of every coin for the universe filter (A22): metaAndAssetCtxs per dex (perps)
+/// 24 h notional volume (USD) and mark of every coin for the universe filter: metaAndAssetCtxs per dex (perps)
 /// or spotMetaAndAssetCtxs (pairs), `[meta, ctxs]`; unmetered POSTs like `instruments`. Perp ctxs follow the universe
 /// by position; spot ctxs name their pair (`coin`) and do not (1,188 ctxs for 349 pairs, 2026-11-05: zipped, @107 HYPE's
 /// volume landed on @109 and HYPE / UBTC fell out of the universe).
@@ -594,7 +594,7 @@ struct HlState { skip: HashSet<Arc<str>>, top: HashMap<Arc<str>, [f64; 4]>, mids
 /// server drops connections it has not heard from in 60 s; the pong also keeps a quiet socket inside `idle`
 fn spec_all(name: &str) -> Spec { Spec::new(name, WS_API).paced().send_gap(SEND_GAP).ping(Duration::from_secs(30), r#"{"method":"ping"}"#) }
 
-/// `counts`: the coins whose l2Book levels also go out as `Counts` (A17 (5))
+/// `counts`: the coins whose l2Book levels also go out as `Counts`
 fn conn(e: &Emit, i: usize, symbols: Vec<Arc<str>>, feeds: &'static Feeds, counts: Option<CountsOf>, table: &Table, conn_tx: &ConnTx) -> Conn {
     let name: Arc<str> = format!("hyperliquid {:?} {i}", e.market).to_lowercase().into();
     let list: List = Arc::new(Mutex::new(symbols));
@@ -687,7 +687,7 @@ fn on_all(e: &Emit, table: &HashSet<Arc<str>>, counts: Option<&CountsOf>, st: &m
                 e.send_arc(c, b.time, Event::Bbo { bid: top[0], bid_qty: top[1], ask: top[2], ask_qty: top[3] });
             }
         }
-        // A29: every pair's 24 h numbers, about every 10 s (one subscription; keyed by coin)
+        // every pair's 24 h numbers, about every 10 s (one subscription; keyed by coin)
         "spotAssetCtxs" => if let Some(rows) = data::<Vec<HlSpotCtx>>(v.data, t) {
             for r in rows {
                 let Some(c) = table.get(r.coin) else { continue };
@@ -715,7 +715,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
     let mut coins: Vec<Arc<str>> = universe.iter().map(|i| i.symbol.clone()).collect();
     let (mut tasks, mut counts) = (vec![], None);
     if market == Market::Perp {
-        // A17 (5): Flowscan's book for the first tier-A coins (unless DCS_FLOWSCAN=0), l2Book counts for the other tier-A ones
+        // Flowscan's book for the first tier-A coins (unless DCS_FLOWSCAN=0), l2Book counts for the other tier-A ones
         let fs: HashSet<Arc<str>> = if flowscan_on() { flowscan_coins(&coins, &tier_a.read().unwrap()) } else { HashSet::new() };
         tasks.extend(spawn_flowscan(&e, &coins.iter().filter(|c| fs.contains(*c)).cloned().collect::<Vec<_>>(), &conn_tx));
         let ta = tier_a.clone();
@@ -782,7 +782,7 @@ fn add_symbols(e: &Emit, conns: &mut Vec<Conn>, new: Vec<Instrument>, feeds: &'s
     }
 }
 
-// ---- Flowscan (A17 (5)): a third party's node-fed Hyperliquid book, every level with its order count ----
+// ---- Flowscan: a third party's node-fed Hyperliquid book, every level with its order count ----
 
 const FLOWSCAN_TOKEN: &str = "https://www.flowscan.xyz/api/l4-book/token";
 const FLOWSCAN_WS: &str = "wss://api.flossington.com/l4/ws";
@@ -921,7 +921,7 @@ fn emit_ctxs<'a>(e: &Emit, table: &HashSet<Arc<str>>, rows: impl Iterator<Item =
         e.send_arc(sym, 0, Event::Mark { mark, index: opt_num(&c["oraclePx"]), funding: opt_num(&c["funding"]), next_funding_ms: Some(next) });
         let oi = num(&c["openInterest"]);
         e.send_arc(sym, 0, Event::OpenInterest { oi, oi_usd: Some(oi * mark) });
-        // A29: the venue's 24 h numbers (no 24 h high / low in the ctx; last = mid)
+        // the venue's 24 h numbers (no 24 h high / low in the ctx; last = mid)
         e.send_arc(sym, 0, Event::Ticker { last: opt_num(&c["midPx"]).unwrap_or(mark), open24h: num(&c["prevDayPx"]), high: f64::NAN, low: f64::NAN,
             vol: num(&c["dayBaseVlm"]), quote_vol: num(&c["dayNtlVlm"]) });
     }

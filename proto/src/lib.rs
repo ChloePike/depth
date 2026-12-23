@@ -29,11 +29,11 @@ impl Ev {
         }
     }
 
-    /// Topic class (design 5.2, A21): 0 fast (trade, liq), 1 book, 2 slow (everything else), 3 bbo.
+    /// Topic class: 0 fast (trade, liq), 1 book, 2 slow (everything else), 3 bbo.
     pub fn class(&self) -> u8 {
         match self {
             Ev::Trade(_) | Ev::Liq(_) => 0,
-            // A29: a venue's ticker push is a latest value like bbo, ring-only, never stored (the collector folds it into Tickers)
+            // a venue's ticker push is a latest value like bbo, ring-only, never stored (the collector folds it into Tickers)
             Ev::Bbo(_) | Ev::Ticker(_) => 3,
             Ev::Book(_) | Ev::Counts(_) | Ev::Orders(_) | Ev::Orderfill(_) => 1,
             _ => 2,

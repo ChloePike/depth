@@ -394,7 +394,7 @@ pub struct App {
     account: account::AccountPanel,
     /// the Hunter page (title bar pill after the markets) and its rules, persisted
     hunter: hunter::HunterView,
-    /// the Earn page (pill after Hunter, A40), not persisted
+    /// the Earn page (pill after Hunter), not persisted
     earn: earn::EarnView,
 }
 

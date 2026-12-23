@@ -1,9 +1,9 @@
-//! A16 scored signals, the same code on both ends: the client evaluates it event by event on whatever feeds it
+//! Scored signals, the same code on both ends: the client evaluates it event by event on whatever feeds it
 //! (direct venues or the relay, the engine does not know which), the core server on the minute rows of every base
 //! (`depth-core-server signals`). `quant::detect` fires on robust z of single series and is too noisy; here every
 //! rule has a horizon, a threshold and a polarity fitted walk-forward on stored history, and fires only while its
 //! out-of-sample precision beat random timing (`RuleCal::ship`, from the server's fitted table, written by its
-//! backtest; the table is not part of this crate). Everything is O(1) per event or minute (A11): EWMA baselines, fixed rings.
+//! backtest; the table is not part of this crate). Everything is O(1) per event or minute: EWMA baselines, fixed rings.
 //! The server hands a client its fitted state as a `Calibration` (fixed little-endian bytes), so a client fires
 //! from its first minutes instead of after a day of warm-up.
 use crate::Exchange;
@@ -28,7 +28,7 @@ pub struct BaseMin { pub t: i64, pub px: f64, pub vol: f64, pub buy_vol: f64, pu
 pub struct VenueMin { pub ex: Option<Exchange>, pub c: f64, pub vol: f64, pub buy_vol: Option<f64>, pub oi: Option<f64>,
     pub funding: Option<f64>, pub liq_buy: f64, pub liq_sell: f64 }
 
-/// Venue minutes -> `BaseMin` (the derive task's rule, A12): px weighted by each venue's last-60-min volume, OI the sum
+/// Venue minutes -> `BaseMin` (the derive task's rule): px weighted by each venue's last-60-min volume, OI the sum
 /// of each venue's latest, funding weighted by it. A venue whose bars lack the aggressor split counts with the
 /// others' buy share. ponytail: one market per Composer; a venue that starts reporting OI steps the sum.
 #[derive(Clone, Debug)]
@@ -70,7 +70,7 @@ impl Composer {
     }
 }
 
-/// Inputs from other producers (A15 Flow, A17 Micro / Pairs / Term / Surface); None until a producer feeds them.
+/// Inputs from other producers (Flow, Micro / Pairs / Term / Surface); None until a producer feeds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Extras {
     /// book flow of the minute, -1..1 (bid adds minus ask adds over both)

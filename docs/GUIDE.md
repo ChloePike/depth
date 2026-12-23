@@ -259,7 +259,7 @@ when you open it and once more 20 minutes later. The server sees the coin's name
 A coin it does not record, or a server that does not answer, falls back to the exchanges' own history. The request follows
 your proxy setting.
 
-**Core Server**: only for those who run their own. With its address and a credential, *Auto* keeps every venue direct and
+**Core Server**: only for those who run their own ([how to build one](SERVER.md)). With its address and a credential, *Auto* keeps every venue direct and
 moves a slow or refused one to the server, *Relay* sends everything through it, *Direct* never uses it. *Trade through the
 core server* sends orders through its encrypted tunnel: the server passes on ciphertext it cannot read, and the exchange
 sees the server's IP, which your API key's whitelist must name.

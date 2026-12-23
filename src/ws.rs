@@ -35,9 +35,9 @@ pub struct Spec {
     pub state: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     /// minimum spacing of outbound login / subscribe messages (pings are never held back)
     pub send_gap: Duration,
-    /// governor priority of this socket's open and subscribe sends (A18): P0 market streams, P2 order-level extras
+    /// governor priority of this socket's open and subscribe sends: P0 market streams, P2 order-level extras
     pub prio: Prio,
-    /// an account / trading stream: while the A20 tunnel is on it goes through it (and only through it)
+    /// an account / trading stream: while the tunnel is on it goes through it (and only through it)
     pub account: bool,
 }
 
@@ -49,7 +49,7 @@ impl Spec {
     pub fn sub(mut self, s: impl Into<String>) -> Self { self.subs.push(s.into()); self }
     pub fn ping(mut self, every: Duration, msg: impl Into<String>) -> Self { self.ping = Some((every, msg.into())); self }
     pub fn login_first(mut self) -> Self { self.login_first = true; self }
-    /// An account stream (A20): through the trading tunnel while it is on.
+    /// An account stream: through the trading tunnel while it is on.
     pub fn account(mut self) -> Self { self.account = true; self }
     /// login_first + messages derived from the first reply (challenge / response handshakes)
     pub fn on_login(mut self, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) -> Self { self.login_first = true; self.on_login = Some(Arc::new(f)); self }
@@ -102,7 +102,7 @@ fn jitter(d: Duration) -> Duration {
 }
 
 /// Spaces outbound messages `gap` apart (a zero gap never waits) and draws each from the host's per-IP message
-/// budget (A18; hosts without one return at once).
+/// budget (hosts without one return at once).
 struct Pacer { next: tokio::time::Instant, gap: Duration, host: String, prio: Prio }
 impl Pacer {
     async fn pace(&mut self) {
@@ -248,7 +248,7 @@ async fn session(spec: &Spec, handler: &mut (impl FnMut(Frame) -> bool + Send)) 
     let opts = Options::default().with_limits(64 << 20, 64 << 20);
     let opts = if DEFLATE.load(std::sync::atomic::Ordering::Relaxed) { opts.with_low_latency_compression() } else { opts };
     let mut b = WebSocket::connect(spec.url.parse()?).with_options(opts);
-    // A20 / A28: an account stream (tunnel on) or any venue stream (Relay mode) takes the tunnel, never the venue directly
+    // an account stream (tunnel on) or any venue stream (Relay mode) takes the tunnel, never the venue directly
     let proxy = tunnel_for(&spec.url, spec.account).or_else(ws_proxy);
     if let Some(p) = proxy { b = b.with_proxy(yawc::Proxy::socks5(p.parse()?)?); }
     let mut ws = timeout(Duration::from_secs(15), b).await??;
@@ -318,7 +318,7 @@ async fn session(spec: &Spec, handler: &mut (impl FnMut(Frame) -> bool + Send)) 
                 _ => true, // pings are answered by yawc
             };
             if !keep { return Ok(()) }
-            // A36: with a read gap, whatever is readable now is taken at once; once drained, the next read waits `gap`
+            // with a read gap, whatever is readable now is taken at once; once drained, the next read waits `gap`
             next = if gap.is_zero() { None } else {
                 match ws.next().now_or_never() { Some(Some(f)) => Some(f), Some(None) => return Ok(()), None => None }
             };
@@ -326,10 +326,10 @@ async fn session(spec: &Spec, handler: &mut (impl FnMut(Frame) -> bool + Send)) 
     }
 }
 
-/// A36: the pause after a market socket is drained before it is read again (0 = read as soon as data arrives, the
+/// The pause after a market socket is drained before it is read again (0 = read as soon as data arrives, the
 /// app's default). Linux acks at each read that drains a queue holding a pushed segment, so a socket read per small
 /// WebSocket message sent one ACK per message: about 6% of the core server's CPU, most of it the virtual NIC's
-/// notify per packet (2026-11-04). The core server sets a few ms (DCS_READ_GAP_MS): one drain and one ACK per
+/// notify per packet (2026-11-04). The core server sets a few ms: one drain and one ACK per
 /// gap per busy socket, at most that much later.
 static READ_GAP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn set_read_gap(d: Duration) { READ_GAP_US.store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed) }
@@ -405,7 +405,7 @@ pub fn http() -> reqwest::Client {
 }
 
 /// The venues' domains (a host is one of them or a subdomain): what the core server's tunnel may reach and what
-/// Relay mode sends through it (A28). The server's allowlist (`crates/relay/src/tunnel.rs`) reads this list, so a new
+/// Relay mode sends through it. A server's tunnel allowlist should be this list, so a new
 /// venue host is added here once; `venue_hosts_are_all_listed` checks every URL in this repo against it. Venues only:
 /// no CDN, no third party (Polymarket, alternative.me, Flowscan stay direct; the server would refuse them anyway).
 pub const VENUE_DOMAINS: &[&str] = &["binance.com", "binancefuture.com", "binance.vision", "bybit.com", "okx.com", "bitget.com", "gateio.ws",
@@ -418,15 +418,15 @@ pub fn venue_host(host: &str) -> bool {
     VENUE_DOMAINS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
 }
 
-/// The one routing decision (A28): the A20 tunnel's SOCKS URL when a connection to `url` must leave from the core
+/// The one routing decision: the tunnel's SOCKS URL when a connection to `url` must leave from the core
 /// server, else None (the user's own proxy setting, `ws_proxy`, direct by default). Through the tunnel: an account /
-/// trading connection while the tunnel is on (A20); in Relay mode every venue host, market WebSockets and REST alike
+/// trading connection while the tunnel is on; in Relay mode every venue host, market WebSockets and REST alike
 /// (the app behaves as if it sat beside the server: nothing reaches a venue from here); in Auto mode a venue host that refused
 /// this region (451 / 403, `note_geo`). Direct mode talks to the venues itself. A host that is no venue's never takes
 /// the tunnel (the server refuses it).
 pub fn tunnel_for(url: &str, account: bool) -> Option<String> { tunnel_for_host(&host_of(url), account) }
 
-/// `tunnel_for` by host (the budget asks per host: a tunneled call shares the core server's IP, A28 / `budget::TUNNEL_SHARE`).
+/// `tunnel_for` by host (the budget asks per host: a tunneled call shares the core server's IP, `budget::TUNNEL_SHARE`).
 pub fn tunnel_for_host(host: &str, account: bool) -> Option<String> {
     let t = crate::tunnel::proxy()?;
     let geo = || GEO.lock().unwrap().iter().any(|(g, _)| g == host);
@@ -446,7 +446,7 @@ pub fn http_for(url: &str) -> reqwest::Client {
 }
 
 /// The client for signed trading and account REST calls, and for every venue's market REST in Relay mode (`http_for`):
-/// through the A20 tunnel while it is on (and then only
+/// through the tunnel while it is on (and then only
 /// through it: a tunnel that cannot open fails the call), else `http()`. A pooled connection is a warm tunnel stream
 /// plus a finished TLS handshake, so it is kept well past `http()`'s 30 s: `tunnel::warm` touches each trading host
 /// every 20 s, and a connection the venue closed meanwhile is seen as EOF and dropped by hyper before reuse.
@@ -613,7 +613,7 @@ pub async fn get_json(url: &str) -> Result<serde_json::Value> {
     send_json(url, &format!("GET {url}"), None, || http_for(url).get(url)).await
 }
 
-/// GET charged `weight` under the host's budget (A18, `budget::rest`): queues until the budget allows at the task's
+/// GET charged `weight` under the host's budget (`budget::rest`): queues until the budget allows at the task's
 /// priority (P2 is shed instead), then feeds the venue's usage headers back; same 429/418 handling as `get_json`.
 /// `get_json_w`'s body unparsed (a big payload read straight into borrowed structs, no Value tree)
 pub async fn get_text_w(url: &str, weight: u32) -> Result<String> {
@@ -716,8 +716,8 @@ mod tests {
     #[test]
     fn host_of_urls() { assert_eq!(host_of("wss://fstream.binance.com/public/stream?streams=x"), "fstream.binance.com"); }
 
-    /// A28: Relay mode sends every venue host through the tunnel, Auto only a geo-refused one, Direct none; an account
-    /// connection takes it in every mode (A20); a host that is no venue's never does.
+    /// Relay mode sends every venue host through the tunnel, Auto only a geo-refused one, Direct none; an account
+    /// connection takes it in every mode; a host that is no venue's never does.
     #[test]
     fn relay_mode_routes_every_venue_host_through_the_tunnel() {
         use crate::source::Mode::{Auto, Direct, Relay};

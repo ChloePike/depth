@@ -40,7 +40,7 @@ pub struct Prefs {
     /// wss://host); the credential is in the Keychain only (`depth::relay::CREDENTIAL_ITEM`)
     pub source: Mode,
     pub relay_endpoint: String,
-    /// A20: signed trading and account traffic through the core server's encrypted tunnel (the venues see its IP;
+    /// signed trading and account traffic through the core server's encrypted tunnel (the venues see its IP;
     /// never a direct fallback). Off by default: a key's IP whitelist must name the server first
     pub trade_tunnel: bool,
     /// chart history from the free public endpoint when no core server is set up (`depth::server_hist::set_public`)
@@ -129,7 +129,7 @@ impl Prefs {
         depth::source::set_mode(self.source);
         depth::server_hist::set_public(self.public_hist);
         depth::relay::set((self.source != Mode::Direct && !endpoint.is_empty()).then(|| depth::relay::Config { endpoint: endpoint.into() }));
-        // A28: Relay mode is "sit beside the server": the tunnel carries every venue connection (market REST, the sockets of
+        // Relay mode is "sit beside the server": the tunnel carries every venue connection (market REST, the sockets of
         // venues the server lacks, trading), so it is on with the mode, not only with the trading switch
         depth::tunnel::set(((self.trade_tunnel || self.source == Mode::Relay) && !endpoint.is_empty()).then_some(endpoint));
     }
@@ -160,7 +160,7 @@ pub struct SettingsView {
     key_err: Option<String>,
     /// venue waiting for the Remove confirmation
     removing: Option<String>,
-    /// A41: the API Keys tab's kind of key: 0 trading, 1 withdrawal (this Mac), 2 Earn (hosted on the core server)
+    /// the API Keys tab's kind of key: 0 trading, 1 withdrawal (this Mac), 2 Earn (hosted on the core server)
     key_role: u8,
     hosted: super::earn::HostedKeys,
     app_icon: Option<egui::TextureHandle>,
@@ -437,7 +437,7 @@ impl SettingsView {
     /// never shows a stored secret (only the key's last four characters) and clears itself.
     fn api_keys(&mut self, ui: &mut Ui, st: &Value, call: &mut Call) {
         ui.add_space(8.0);
-        // A41: three kinds of key, each with its own permissions; a switch closes any open form
+        // three kinds of key, each with its own permissions; a switch closes any open form
         ui.horizontal(|ui| {
             for (i, name) in [l("Trading"), l("Withdrawal"), l("Earn (core server)")].into_iter().enumerate() {
                 if ui.selectable_label(self.key_role == i as u8, name).clicked() && self.key_role != i as u8 {

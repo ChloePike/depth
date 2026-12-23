@@ -456,7 +456,7 @@ fn series(it: impl Iterator<Item = (i64, f64)>) -> Vec<(i64, f64)> {
 }
 
 
-// ---- full market (design phase 1d): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// contracts -> base for the whole universe, read per frame; additions insert
 type Table = Arc<RwLock<HashMap<Arc<str>, f64>>>;
@@ -502,7 +502,7 @@ fn parse_instruments(market: Market, d: &Value, hours: &HashMap<String, u32>) ->
 fn per_conn(market: Market) -> usize { if market == Market::Perp { 80 } else { 160 } }
 
 /// books (diff, 400 levels, 100 ms) plus the real-time bbo-tbt for tier A, books5 snapshots for the tail (its bbo is
-/// their top, A31), trades for all
+/// their top), trades for all
 fn sub_args(list: &[Arc<str>], tier_a: &std::collections::HashSet<Arc<str>>) -> Vec<Value> {
     list.iter().flat_map(|s| {
         let a = tier_a.contains(s);
@@ -547,7 +547,7 @@ fn conn(e: &Emit, i: usize, symbols: Vec<Arc<str>>, table: &Table, tier_a: &Tier
 }
 
 /// One symbol's book state on a full-market socket: the last applied `books` seqId (None while waiting for a snapshot
-/// after a gap) and the last top of its books5 snapshots (the tail's Bbo, A31; tier A has bbo-tbt).
+/// after a gap) and the last top of its books5 snapshots (the tail's Bbo; tier A has bbo-tbt).
 #[derive(Default)]
 struct Bk { seq: Option<i64>, top: crate::ex::Top }
 
@@ -624,7 +624,7 @@ fn on_all(e: &Emit, table: &HashMap<Arc<str>, f64>, books: &mut HashMap<Arc<str>
                 }
                 bk.seq = d.seq;
                 e.send_arc(sym, ts, Event::Book { snapshot, bids: lv(&d.bids), asks: lv(&d.asks) });
-                // A17 (5): order counts ride on the same frame, no subscription of their own; the 4th field of a level
+                // order counts ride on the same frame, no subscription of their own; the 4th field of a level
                 let cnt = |x: &[Lvl]| x.iter().map(|l| (fl(l.0), fl(l.1) * ct, fl(l.3) as u32)).collect::<Vec<_>>();
                 e.send_arc(sym, ts, Event::Counts { snapshot, bids: cnt(&d.bids), asks: cnt(&d.asks) });
             }
@@ -663,7 +663,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
         let (e2, t2) = (e.clone(), table.clone());
         tasks.push(tokio::spawn(ws::poll("okx swap rest".into(), Duration::from_secs(10), move || { let (e, t) = (e2.clone(), t2.clone()); async move { poll_swap_rest(&e, &t).await } })));
     }
-    // A29: 24 h numbers of every instrument. OKX has no all-market ticker channel (per-instrument `tickers` pushes
+    // 24 h numbers of every instrument. OKX has no all-market ticker channel (per-instrument `tickers` pushes
     // every 100 ms), so one weight-1 call per market every 10 s; relay clients get the rows from the server
     let (e2, t2, ty) = (e.clone(), table.clone(), if market == Market::Perp { "SWAP" } else { "SPOT" });
     tasks.push(tokio::spawn(ws::poll(format!("okx {ty} tickers"), Duration::from_secs(10), move || { let (e, t) = (e2.clone(), t2.clone());
@@ -673,7 +673,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
     tasks.push(tokio::spawn(async move {
         loop {
             tokio::select! {
-                // a queued removal goes first: remove + add of one symbol is a re-subscribe (A22)
+                // a queued removal goes first: remove + add of one symbol is a re-subscribe
                 biased;
                 Some(gone) = rm_rx.recv() => remove_symbols(&conns, &gone, &table, &tier_a, &conn_tx),
                 Some(new) = add_rx.recv() => add_symbols(&e, &mut conns, new, &table, &tier_a, &conn_tx, cap),
@@ -708,7 +708,7 @@ fn add_symbols(e: &Emit, conns: &mut Vec<Conn>, new: Vec<Instrument>, table: &Ta
     }
 }
 
-/// Instruments out (A22): out of the table (no more REST rows, liquidations dropped) and their connection's list,
+/// Instruments out: out of the table (no more REST rows, liquidations dropped) and their connection's list,
 /// unsubscribed from both tiers' channels in one message per touched connection, its Up re-announced.
 fn remove_symbols(conns: &[Conn], gone: &[Arc<str>], table: &Table, tier_a: &TierA, conn_tx: &ConnTx) {
     let mut touched: HashMap<usize, Vec<Value>> = HashMap::new();
@@ -859,7 +859,7 @@ mod tests {
         let m = collect(|e| {
             let mut f = |f: Frame| on_all(e, &t, &mut HashMap::new(), &dtx, f);
             frame(&mut f, json!({"arg": {"channel": "books5", "instId": "BTC-USDT-SWAP"}, "data": [{"ts": "5", "bids": [["100", "200", "0", "3"]], "asks": [["101", "300", "0", "1"]]}]}));
-            // A31: the tail's bbo is the books5 top; tier A's comes from bbo-tbt
+            // the tail's bbo is the books5 top; tier A's comes from bbo-tbt
             frame(&mut f, json!({"arg": {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"}, "data": [{"ts": "6", "bids": [["100", "200", "0", "3"]], "asks": [["101", "300", "0", "1"]]}]}));
             frame(&mut f, json!({"arg": {"channel": "trades", "instId": "BTC-USDT-SWAP"}, "data": [{"instId": "BTC-USDT-SWAP", "ts": "7", "px": "100", "sz": "10", "side": "sell"}]}));
             frame(&mut f, json!({"arg": {"channel": "liquidation-orders", "instType": "SWAP"}, "data": [
@@ -895,7 +895,7 @@ mod tests {
         });
         let got: Vec<_> = m.iter().filter(|m| matches!(m.ev, Event::Book { .. })).map(|m| (&*m.symbol, matches!(m.ev, Event::Book { snapshot: true, .. }))).collect();
         assert_eq!(got, [("A-USDT", true), ("B-USDT", true), ("B-USDT", false), ("A-USDT", true), ("A-USDT", false)]);
-        // each applied books frame also carries its levels' order counts (A17); dropped frames carry none
+        // each applied books frame also carries its levels' order counts; dropped frames carry none
         let counts: Vec<_> = m.iter().filter(|m| matches!(m.ev, Event::Counts { .. })).map(|m| &*m.symbol).collect();
         assert_eq!(counts, ["A-USDT", "B-USDT", "B-USDT", "A-USDT", "A-USDT"]);
         let sent: Vec<Value> = std::iter::from_fn(|| drx.try_recv().ok()).map(|s| serde_json::from_str(&s).unwrap()).collect();
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!((bids[0], asks[0], m[1].ts), ((100.0, 2.0, 3), (101.0, 3.0, 1), 5));
     }
 
-    /// A31: a tier-A `books` snapshot then deltas (the captured 4-field levels, sizes in contracts) emit no Bbo (its
+    /// a tier-A `books` snapshot then deltas (the captured 4-field levels, sizes in contracts) emit no Bbo (its
     /// bbo-tbt does, in base units); a books5 push repeats its Bbo only when the top moved; the per-base `on_msg` still
     /// reads `bbo-tbt`
     #[test]
@@ -993,7 +993,7 @@ mod tests {
         assert!(crx.try_recv().is_err(), "no tier-A symbol: no counts Up");
     }
 
-    /// A22: removed instruments leave the table and the list, one unsubscribe per connection, Up again without them.
+    /// removed instruments leave the table and the list, one unsubscribe per connection, Up again without them.
     #[tokio::test]
     async fn remove_unsubscribes_and_re_announces() {
         let (ctx, mut crx) = mpsc::unbounded_channel();

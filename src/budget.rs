@@ -1,4 +1,4 @@
-//! A18 rate-limit governor: one budget per venue host for the whole process. Every socket open (`ws::run` /
+//! Rate-limit governor: one budget per venue host for the whole process. Every socket open (`ws::run` /
 //! `ws::once`), every subscribe send (`ws::session`) and every REST call (`ws::get_json*`, `post_json`) draws from
 //! it, whoever makes it: full-market connectors, per-base app connectors, order-level extras, the server's backfill.
 //!
@@ -48,7 +48,7 @@ pub struct Limits {
     pub rest: (u32, i64),
     /// weight of a call that names none (`get_json`, `post_json`)
     pub weight: u32,
-    /// socket-open token bucket: (burst, ms per token); design 3.2, well under the published connect rates
+    /// socket-open token bucket: (burst, ms per token), well under the published connect rates
     pub open: (u32, i64),
     /// WebSocket connections per IP (venue-wide)
     pub conns: Option<u32>,
@@ -106,7 +106,7 @@ pub fn limits(host: &str) -> Limits {
 
 /// REST share of the published limit each priority may fill (P2 / P3 scaled by the AIMD rate).
 const SHARE: [f64; 4] = [0.70, 0.50, 0.45, 0.40];
-/// A28: the share of a host's limit this app may fill when its calls go through the core server's tunnel (`ws::tunnel_for_host`),
+/// The share of a host's limit this app may fill when its calls go through the core server's tunnel (`ws::tunnel_for_host`),
 /// whatever the priority. The venue then counts them against the server's IP, where the collector's own governor runs
 /// (P1 50%, its backfill 40% x rate): 25% + 50% stays under the limit with no coordination, and on the venues that
 /// answer usage headers (Binance, Bybit, OKX, Gate, Bitget) `observe` counts the collector's calls too, so this share
@@ -134,7 +134,7 @@ struct Host {
     strikes: u32, strike_at: i64,
     waiting: [u32; 4],
     n429: u64, bans: u64, hot: u64, shed: u64, waits: u64,
-    /// A28: this host's calls ride the core server's tunnel (set per call by `rest`): TUNNEL_SHARE caps every priority
+    /// this host's calls ride the core server's tunnel (set per call by `rest`): TUNNEL_SHARE caps every priority
     tunneled: bool,
 }
 
@@ -506,7 +506,7 @@ mod tests {
         assert!(s.rest("x", 1, P1, T).is_err());
     }
 
-    /// A28: through the tunnel P0 / P1 stop at TUNNEL_SHARE_USER (50% of fapi's 2,400 = 1,200), P2 / P3 at
+    /// through the tunnel P0 / P1 stop at TUNNEL_SHARE_USER (50% of fapi's 2,400 = 1,200), P2 / P3 at
     /// TUNNEL_SHARE (600), P3's own 40% x rate still applies below it; off the tunnel the shares are the table's again.
     #[test]
     fn tunneled_calls_take_a_quarter_at_most() {

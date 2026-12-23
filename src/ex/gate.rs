@@ -312,7 +312,7 @@ fn tidy(mut k: Vec<Kline>, start: i64, end: i64, bars: usize, tf: u32) -> Vec<Kl
     continuous_tf(k, end, bars, tf)
 }
 
-// ---- full market (design phase 3b): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// per symbol: contracts -> base (1.0 spot) and the funding interval in hours (perp), read per frame; additions insert
 type Table = Arc<RwLock<HashMap<Arc<str>, (f64, Option<f64>)>>>;
@@ -446,7 +446,7 @@ fn emit_mark_oi(e: &Emit, s: &Arc<str>, mult: f64, hours: Option<f64>, x: &Value
         next_funding_ms: x["funding_next_apply"].as_i64().map(|s| s * 1000) });
     let oi = num(&x["total_size"]) * mult;
     if oi.is_finite() { e.send_arc(s, 0, Event::OpenInterest { oi, oi_usd: Some(oi * mark).filter(|x| x.is_finite()) }); }
-    // A29: the venue's own 24 h ticker; Gate gives a change % instead of the price 24 h ago, turned back into it
+    // the venue's own 24 h ticker; Gate gives a change % instead of the price 24 h ago, turned back into it
     let (last, chg) = (num(&x["last"]), num(&x["change_percentage"]));
     if last > 0.0 {
         let open24h = if chg.is_finite() && chg > -100.0 { last / (1.0 + chg / 100.0) } else { f64::NAN };
