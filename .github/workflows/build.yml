@@ -12,8 +12,25 @@ permissions:
   contents: read
 
 jobs:
+  # which parts a push or pull request touched; a tag or a manual run has nothing to compare with and builds everything
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.diff.outputs.app }}
+      firmware: ${{ steps.diff.outputs.firmware }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: scripts/ci-changes.sh "$BASE" | tee -a "$GITHUB_OUTPUT"
+
   # One job per OS: the egui app (ui/src/main.rs) on macOS, Windows and Linux
   build:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -75,6 +92,8 @@ jobs:
   # Depth keyboard firmware (hardware/keyboard): the userspace and each board's keymap dropped into a
   # fresh QMK tree and compiled in QMK's own build image
   firmware:
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     name: firmware
     runs-on: ubuntu-latest
     container: ghcr.io/qmk/qmk_cli
