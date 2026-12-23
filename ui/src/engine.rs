@@ -887,7 +887,7 @@ impl CellFeed {
         for &e in &self.venues {
             let (agg, stats, ctx, sub, m) = (self.agg.clone(), self.stats.clone(), ctx.clone(), Sub { market: self.market, base: self.base.clone(), quote: "USDT".into() }, self.market);
             rt.spawn(async move {
-                let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone()))).await;
+                let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), true).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history_tf(e, m, tf, &h);
                 let mut s = stats.lock().unwrap();
@@ -1033,12 +1033,12 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(ex, &sub, 1, &stats, Some((agg.clone(), ctx.clone()))).await;
+                    let h = cached_history(ex, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history(ex, market, &h);
                     // today's recorded flow that arrived after the history stopped waiting but before these bars were
                     // seeded found no bars to fill (the OFI pane stayed empty from midnight); fill them now
-                    if let Some(h) = depth::server_hist::today_now(&sub.base).and_then(|t| t.venues.get(&(ex, market)).cloned()) { a.fold_flow(ex, market, &h); }
+                    if let Some(h) = depth::server_hist::today_now(&sub.base).and_then(|t| t.venues.get(&(ex, market)).cloned()) { a.fold_flow(ex, market, &h); a.fold_today(ex, market, &h); }
                     let mut s = stats.lock().unwrap();
                     s.hist_pending -= 1;
                     if s.hist_pending == 0 { a.finish_history(); }
@@ -1083,7 +1083,9 @@ impl Engine {
                             if round > 0 { tokio::time::sleep(Duration::from_secs(gap)).await; }
                             let Some(t) = depth::server_hist::today(&base).await else { continue };
                             let mut a = agg.lock().unwrap();
-                            for ((ex, m), h) in &t.venues { a.add_recorded(*ex, *m, h) }
+                            let mut changed = false;
+                            for ((ex, m), h) in &t.venues { a.add_recorded(*ex, *m, h); changed |= a.fold_today(*ex, *m, h); }
+                            if changed { a.finish_history(); }
                             drop(a);
                             ctx.request_repaint();
                         }
@@ -1654,7 +1656,7 @@ impl Engine {
         for market in HISTORY_MARKETS {
             let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
             rt.spawn(async move {
-                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone()))).await;
+                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), false).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history(e, market, &h);
                 a.finish_history();
@@ -1665,7 +1667,7 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone()))).await;
+                    let h = cached_history(e, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history_tf(e, market, tf, &h);
                     a.finish_history_tf(tf);
@@ -1691,7 +1693,7 @@ impl Engine {
             for market in HISTORY_MARKETS {
                 let (agg, stats, ctx, sub) = (self.agg.clone(), self.stats.clone(), ctx.clone(), self.sub(market));
                 rt.spawn(async move {
-                    let h = cached_history(ex, &sub, tf, &stats, Some((agg.clone(), ctx.clone()))).await;
+                    let h = cached_history(ex, &sub, tf, &stats, Some((agg.clone(), ctx.clone())), false).await;
                     let mut a = agg.lock().unwrap();
                     a.load_history_tf(ex, market, tf, &h);
                     let mut s = stats.lock().unwrap();
@@ -1740,7 +1742,7 @@ impl Engine {
         for &e in &f.venues {
             let (agg, stats, ctx, sub) = (f.agg.clone(), f.stats.clone(), ctx.clone(), sub.clone());
             rt.spawn(async move {
-                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone()))).await;
+                let h = cached_history(e, &sub, 1, &stats, Some((agg.clone(), ctx.clone())), true).await;
                 let mut a = agg.lock().unwrap();
                 a.load_history(e, market, &h);
                 let mut s = stats.lock().unwrap();
@@ -2648,9 +2650,11 @@ fn recent_put(base: &str, k: (Exchange, Market, u32), h: &History) {
 /// Where a load's past days go when they arrive after it (the agg it seeded, to repaint): without one the load waits.
 type Late = Option<(Arc<Mutex<Agg>>, eframe::egui::Context)>;
 
-async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>, late: Late) -> History {
-    // A13: the past days from a server's files, today (not built yet) from the venue
-    if depth::server_hist::ready() {
+async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>, late: Late, cell: bool) -> History {
+    let own = depth::relay::config().is_some();
+    // A13: the past days from a server's files, today (not built yet) from the venue. A cell of another symbol shows one
+    // venue in direct mode: not worth the public endpoint's week of every venue (up to 110 MB)
+    if depth::server_hist::ready() && (own || !cell) {
         let key = (ex, sub.market, tf);
         let step = tf as i64 * 60_000;
         let kept = recent_get(&sub.base, key);
@@ -2686,7 +2690,9 @@ async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stat
                 (None, None) => depth::server_hist::days(ex, sub.market, &sub.base).await,
                 (None, Some(_)) => None,
             }; (r, t0.elapsed().as_secs_f64()) },
-            async { let r = tokio::time::timeout(Duration::from_secs(10), depth::server_hist::today(&sub.base)).await.ok().flatten(); (r, t0.elapsed().as_secs_f64()) },
+            // the public endpoint's today takes 4-20 s: the engine puts it on the drawn bars when it lands
+            async { let r = if own { tokio::time::timeout(Duration::from_secs(10), depth::server_hist::today(&sub.base)).await.ok().flatten() }
+                else { depth::server_hist::today_now(&sub.base) }; (r, t0.elapsed().as_secs_f64()) },
             async { let r = venue_tail(ex, sub, tf, tail).await; (r, t0.elapsed().as_secs_f64()) });
         // today's recorded series (book flow, liquidations, predicted funding, OI) ride with its candles, as the past
         // days' do: the OFI / book flow panes were empty from midnight until the app opened. Heatmap, algos and
@@ -3065,7 +3071,7 @@ mod tests {
             let stats = Arc::new(Mutex::new(Stats::default()));
             let jobs: Vec<_> = venues.iter().flat_map(|&e| HISTORY_MARKETS.into_iter().flat_map(move |m| [1u32, 60].map(move |tf| (e, m, tf)))).map(|(e, m, tf)| {
                 let (stats, sub) = (stats.clone(), Sub { market: m, base: base.into(), quote: "USDT".into() });
-                rt.spawn(async move { let h = cached_history(e, &sub, tf, &stats, None).await; (e, m, tf, h.klines.len(), t0.elapsed().as_secs_f64()) })
+                rt.spawn(async move { let h = cached_history(e, &sub, tf, &stats, None, false).await; (e, m, tf, h.klines.len(), t0.elapsed().as_secs_f64()) })
             }).collect();
             let mut done: Vec<_> = jobs.into_iter().map(|j| rt.block_on(j).unwrap()).collect();
             done.sort_by(|a, b| b.4.total_cmp(&a.4));

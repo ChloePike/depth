@@ -73,7 +73,7 @@ impl Venue {
 
 /// One minute of chart data. State fields (cvd, oi, funding, basis, ls) carry forward into
 /// bars that have no new update; flow fields (volumes, liquidations) start at zero.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bar {
     pub t: i64,
     pub o: f64, pub h: f64, pub l: f64, pub c: f64,
@@ -1285,6 +1285,33 @@ impl Agg {
         }
     }
 
+    /// A today that lands after the chart was drawn from the venue's candles: its aggressor split, liquidations and
+    /// predicted funding on the venue's closed minutes, replaced and never added. True when a bar changed: call
+    /// `finish_history` once after all venues.
+    pub fn fold_today(&mut self, ex: Exchange, market: Market, h: &History) -> bool {
+        let Some(closed) = h.klines.last().map(|k| k.t) else { return false };
+        let Some(s) = self.series.get_mut(&(Some(ex), market)) else { return false };
+        let rec = history_bars(&History { klines: h.klines.clone(), liq: h.liq.clone(), funding_pred: h.funding_pred.clone(), ..Default::default() });
+        let split: std::collections::HashSet<i64> = h.klines.iter().filter(|k| k.buy.is_some()).map(|k| k.t).collect();
+        let (mut shift, mut changed) = (0.0, false);
+        for b in s.bars.iter_mut() {
+            if b.t <= closed && let Ok(i) = rec.binary_search_by_key(&b.t, |r| r.t) {
+                let (r, was) = (&rec[i], b.clone());
+                if split.contains(&r.t) {
+                    (b.buy, b.sell) = (r.buy, r.sell);
+                    b.vol = b.vol.max(r.buy + r.sell);
+                    shift += (b.buy - b.sell) - (was.buy - was.sell);
+                }
+                if r.liq_long + r.liq_short > 0.0 { (b.liq_long, b.liq_short) = (r.liq_long, r.liq_short) }
+                b.funding_h = b.funding_h.or(r.funding_h);
+                changed |= *b != was;
+            }
+            b.cvd += shift;
+        }
+        self.venues.entry((ex, market)).or_default().cvd += shift;
+        changed
+    }
+
     /// Returns the open time of the last history minute kept (i64::MIN if none).
     /// The server's recorded heatmap minutes, algo detections and footprint rows (relay mode) behind the live ones: from
     /// the past days at seeding, and from today's files whenever they arrive (`server_hist::today`, A32 / A33).
@@ -2294,6 +2321,30 @@ mod tests {
         assert_eq!(at(&a, Some(ex)), 0.0);
         a.fold_flow(ex, mk, &today);
         assert_eq!((at(&a, Some(ex)), at(&a, None)), (7.0, 7.0));
+    }
+
+    #[test]
+    fn a_late_today_gives_the_drawn_bars_their_split_and_liquidations() {
+        let (ex, mk) = (Exchange::Okx, Market::Perp);
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let k = |i: i64, buy| Kline { t: t0 + i * BAR_MS, o: 100.0, h: 100.0, l: 100.0, c: 100.0, vol: 10.0, buy };
+        a.load_history(ex, mk, &History { klines: vec![k(0, None), k(1, None), k(2, None)], oi: vec![(t0, 50.0)], ..Default::default() });
+        a.on(&msg(ex, mk, "X", t0 + 3 * BAR_MS, Event::Trade { px: 100.0, qty: 1.0, side: Side::Buy }));
+        a.finish_history();
+        // the server has minutes 0 and 1; a liquidation of minute 2 is not a closed minute's sum yet
+        let today = History { klines: vec![k(0, Some(7.0)), k(1, Some(4.0))], liq: vec![(t0 + 5, 100.0, 2.0, true), (t0 + 2 * BAR_MS, 100.0, 9.0, true)],
+            funding_pred: vec![(t0, 1e-5)], ..Default::default() };
+        assert!(a.fold_today(ex, mk, &today));
+        a.finish_history();
+        for src in [Some(ex), None] {
+            let bars = &a.series[&(src, mk)].bars;
+            assert_eq!(bars.iter().map(|b| b.cvd).collect::<Vec<_>>(), [4.0, 2.0, 2.0, 3.0]);
+            assert_eq!(bars.iter().map(|b| b.liq_short).collect::<Vec<_>>(), [2.0, 0.0, 0.0, 0.0]);
+            assert_eq!(bars[1].funding_h, Some(1e-5));
+        }
+        assert_eq!(a.venues[&(ex, mk)].cvd, 3.0);
+        assert!(!a.fold_today(ex, mk, &today));
     }
 
     /// Relay mode (A5 / A15): the server's record of a closed minute replaces what the app summed from the relayed

@@ -107,14 +107,8 @@ const KEEP_TODAY: Duration = Duration::from_secs(180);
 /// asked for within a day (a base nobody asked for has none until its next pass). Never on disk (they grow), kept 3
 /// minutes in memory, one fetch per base shared by every venue and timeframe. The engine adds their heatmap, algos and
 /// footprint (`Agg::add_recorded`) when they arrive.
-/// Its book flow, liquidations and predicted funding join the chart history with its candles (`cached_history`); a
-/// today that misses the history's 10 s wait still fills the seeded bars' flow (`Agg::add_recorded`).
-/// ponytail: a late today adds no liquidations or predicted funding (sums, not replaceable); fold them in if needed
-/// Today's files of `base` if a `today` fetch has already finished, without waiting or fetching.
-pub fn today_now(base: &str) -> Option<Arc<Fetched>> {
-    TODAY.lock().unwrap().as_ref()?.get(&base.to_uppercase())?.get().map(|(_, f)| f.clone())
-}
-
+/// Its book flow, liquidations and predicted funding join the chart history with its candles (`cached_history`), or the
+/// bars already drawn when it lands later (`Agg::add_recorded`, `Agg::fold_today`).
 pub async fn today(base: &str) -> Option<Arc<Fetched>> {
     if !on() { return None }
     let slot = {
@@ -131,6 +125,11 @@ pub async fn today(base: &str) -> Option<Arc<Fetched>> {
         if let Err(e) = &r { eprintln!("[server history] {base} today: {e:#}") }
         (Instant::now(), Arc::new(r.unwrap_or_default()))
     }).await.1.clone() }).await.ok()
+}
+
+/// Today's files of `base` if a `today` fetch has already finished, without waiting or fetching.
+pub fn today_now(base: &str) -> Option<Arc<Fetched>> {
+    TODAY.lock().unwrap().as_ref()?.get(&base.to_uppercase())?.get().map(|(_, f)| f.clone())
 }
 
 /// The server's base-days of `base` up to the start of today (option stats per minute, the signals it fired), or
