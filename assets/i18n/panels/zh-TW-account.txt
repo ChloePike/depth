@@ -78,7 +78,6 @@ Limit = 限價
 Limit Close in Order Panel = 在下單面板限價平倉
 Liq. Price = 強平價
 Loading… = 載入中…
-Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server. = 本地多交易所交易終端，完全運行在這台 Mac 上：沒有中轉，沒有伺服器。
 macOS Keychain (depth) = macOS 鑰匙圈（depth）
 Maker = 掛單
 Margin = 保證金

@@ -43,6 +43,8 @@ pub struct Prefs {
     /// A20: signed trading and account traffic through the core server's encrypted tunnel (the venues see its IP;
     /// never a direct fallback). Off by default: a key's IP whitelist must name the server first
     pub trade_tunnel: bool,
+    /// chart history from the free public endpoint when no core server is set up (`depth::server_hist::set_public`)
+    pub public_hist: bool,
     /// keyboard shortcuts (hotkeys::complete fills in actions added later)
     #[serde(deserialize_with = "super::lenient_vec")]
     pub hotkeys: Vec<super::hotkeys::Binding>,
@@ -74,7 +76,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemePref::System, tz_min: None, accent: ORANGE, red_up: false, zoom: 1.0, radius: 4, confirm: true, fees: BTreeMap::new(), hl_flowscan: false, book_tape: true, tray: true, proxy: ProxyMode::None, proxy_url: String::new(), source: Mode::Auto, relay_endpoint: String::new(), trade_tunnel: false, hotkeys: super::hotkeys::defaults(), hot_usdt: 0.0, hot_loan: 0, terminal: false, fill_sound: "depth:bell".into(), risk: Default::default(), demo: false, demo_balance: depth::demo::START_BALANCE, hunter: true, hunter_notify: false, tp_roe: false, sl_roe: false, scripts: true }
+        Prefs { theme: ThemePref::System, tz_min: None, accent: ORANGE, red_up: false, zoom: 1.0, radius: 4, confirm: true, fees: BTreeMap::new(), hl_flowscan: false, book_tape: true, tray: true, proxy: ProxyMode::None, proxy_url: String::new(), source: Mode::Auto, relay_endpoint: String::new(), trade_tunnel: false, public_hist: true, hotkeys: super::hotkeys::defaults(), hot_usdt: 0.0, hot_loan: 0, terminal: false, fill_sound: "depth:bell".into(), risk: Default::default(), demo: false, demo_balance: depth::demo::START_BALANCE, hunter: true, hunter_notify: false, tp_roe: false, sl_roe: false, scripts: true }
     }
 }
 
@@ -125,6 +127,7 @@ impl Prefs {
         depth::ws::set_proxy(self.proxy, &self.proxy_url);
         let endpoint = self.relay_endpoint.trim();
         depth::source::set_mode(self.source);
+        depth::server_hist::set_public(self.public_hist);
         depth::relay::set((self.source != Mode::Direct && !endpoint.is_empty()).then(|| depth::relay::Config { endpoint: endpoint.into() }));
         // A28: Relay mode is "sit beside the server": the tunnel carries every venue connection (market REST, the sockets of
         // venues the server lacks, trading), so it is on with the mode, not only with the trading switch
@@ -278,7 +281,10 @@ impl SettingsView {
         section(ui, l("Order book"), "", |ui| {
             row(ui, l("Trades under the book"), |ui| { kit::switch(ui, &mut p.book_tape); });
         });
-        section(ui, l("Data sources"), l("Flowscan runs a Hyperliquid node and publishes its book with order counts about every 130 ms (the public feed: every few seconds), which makes the order-by-order estimate in the book much closer. It is a third-party, undocumented service and may stop working; when it fails Depth retries, and turning this off goes back to the public feed."), |ui| {
+        section(ui, l("Data sources"), l("The past week of a chart (bars, order flow, heatmap, footprint) as one download from Depth's free server instead of paging every exchange. It sees the coin you open and your IP address: no account, keys or orders. Live data always comes from the exchanges. Off: every exchange is asked."), |ui| {
+            row(ui, l("Chart history from the Depth server"), |ui| { kit::switch(ui, &mut p.public_hist); });
+        });
+        section(ui, "", l("Flowscan runs a Hyperliquid node and publishes its book with order counts about every 130 ms (the public feed: every few seconds), which makes the order-by-order estimate in the book much closer. It is a third-party, undocumented service and may stop working; when it fails Depth retries, and turning this off goes back to the public feed."), |ui| {
             row(ui, l("Hyperliquid orders via Flowscan"), |ui| { kit::switch(ui, &mut p.hl_flowscan); });
         });
         section(ui, "", t("set.hunter_desc"), |ui| {
@@ -620,8 +626,7 @@ impl SettingsView {
             let img = decode_png(include_bytes!("../../assets/appicon/icon-1024.png")).unwrap_or_default();
             ui.ctx().load_texture("appicon", img, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
         }).clone();
-        section(ui, "", l(os("Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server.", "Local multi-exchange trading terminal. Runs entirely on this PC: no relay, no server.",
-            "Local multi-exchange trading terminal. Runs entirely on this computer: no relay, no server.")), |ui| {
+        section(ui, "", l("Local multi-exchange trading terminal. No account: your API keys stay on this computer."), |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(76.0);
                 ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(56.0, 56.0)));

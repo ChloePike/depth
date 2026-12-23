@@ -7,7 +7,7 @@
 
 A local, multi-exchange crypto trading terminal for macOS, Windows and Linux. Twelve venues streamed side by side,
 aggregated into one book, one tape and one chart, with order entry on the venues you hold keys for.
-Direct mode runs everything on your machine, no server or account; relay mode reads your own core server instead.
+No account: the app talks to the exchanges itself, and your keys and orders never pass through a Depth server.
 
 ![Depth: BTC perpetual across every venue, with the liquidation map, book heatmap and demo positions](docs/screenshot.png)
 
@@ -25,6 +25,10 @@ perpetuals and options (where the venue lists them).
 - Trades tape, liquidations, open interest, funding (hourly-normalized, with countdown), basis,
   long/short ratios, option chains with greeks
 - Per-venue share of volume and resting depth
+
+**History without keeping the app open**: the past week of a chart (bars, order flow, book heatmap, liquidations,
+footprint) arrives as one download from a free public server, for the coins it records; any other comes from the
+exchanges as before. See [what that server sees](#the-free-history-server).
 
 **Chart**: candles from 1m to 1W in one to four cells, MA, Bollinger, session VWAP with ±1σ/±2σ
 bands, visible-range volume profile (POC, value area, high-volume nodes), breakouts, mark price,
@@ -73,6 +77,17 @@ troubleshooting) is in **[docs/GUIDE.md](docs/GUIDE.md)** ([中文](docs/GUIDE.z
 - Use read-only keys first; never enable withdrawal permission.
 - Every order goes through a confirmation sheet (configurable); destructive actions ask twice.
 
+## The free history server
+
+`https://data.depth.mtf.exchange/dhf/<COIN>/<YYYYMMDD>` serves recorded chart history: today and the seven days before it,
+no key. Depth asks it for the coin you open, so it sees that coin's name and your IP address, and nothing else: no account,
+keys, positions or orders. Live data and trading go to the exchanges and never to it. It is rate-limited and comes without
+any promise of uptime: when it does not answer, Depth asks the exchanges. Turn it off in Settings → General → *Chart
+history from the Depth server*.
+
+Relay mode (Settings → Core Server) is for people who run a core server of their own: it needs that server's address and a
+credential from its operator, and is off until both are set.
+
 ## Download
 
 Each [release](https://github.com/ChloePike/depth/releases) has macOS (Apple silicon), Windows x64 and
@@ -100,6 +115,7 @@ cargo run --release -p t1-ui                             # run the app (any plat
 ## Layout
 
 ```
+proto/      history file and relay wire format (crate depth-proto)
 src/        data layer: exchange connectors (src/ex), aggregation (agg.rs), trading (trade/),
             routing (route.rs), signals and models (quant.rs), WebSocket / REST plumbing (ws.rs)
 ui/         the app (eframe / egui): chart, book, options, order panel, account tables, settings

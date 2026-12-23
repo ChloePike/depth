@@ -37,8 +37,10 @@ pub const MAGIC: &[u8; 4] = b"DHF2";
 pub const TRADES_MAGIC: &[u8; 4] = b"DHT1";
 pub const BASE_MAGIC: &[u8; 4] = b"DHB1";
 pub const FP_MAGIC: &[u8; 4] = b"DHP1";
-/// A decoded body never exceeds this (a symbol-day is ~0.2 MB raw, the busiest trades day ~10 M trades x 32 B).
+/// A decoded trades body never exceeds this (the busiest day is ~10 M trades x 32 B), any other MAX_DAY_RAW (a
+/// symbol-day is ~0.2 MB, a wide footprint day ~25 MB): these files also come from a public endpoint.
 const MAX_RAW: u64 = 1 << 30;
+const MAX_DAY_RAW: u64 = 128 << 20;
 
 /// One series: stamps and N parallel columns.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,8 +105,15 @@ fn seal(magic: &[u8; 4], b: &[u8]) -> std::io::Result<Vec<u8>> {
 fn open(magic: &[u8; 4], b: &[u8]) -> Option<Vec<u8>> {
     let z = b.strip_prefix(magic)?;
     let n = zstd::zstd_safe::get_frame_content_size(z).ok()??;
-    if n > MAX_RAW { return None }
+    if n > if magic == TRADES_MAGIC { MAX_RAW } else { MAX_DAY_RAW } { return None }
     zstd::bulk::decompress(z, n as usize).ok()
+}
+
+/// The files of a bundle (the public endpoint's answer, one base's day): each u32 length + the file. None when cut short.
+pub fn bundle(mut b: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = vec![];
+    while !b.is_empty() { out.push(get_str(&mut b)?) }
+    Some(out)
 }
 
 /// The book heatmap of a day: one column per minute, flattened.

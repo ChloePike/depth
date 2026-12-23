@@ -78,7 +78,6 @@ Limit = Límite
 Limit Close in Order Panel = Cierre límite en el panel de órdenes
 Liq. Price = Precio de liq.
 Loading… = Cargando…
-Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server. = Terminal de trading multi-exchange local. Funciona por completo en este Mac: sin relé, sin servidor.
 macOS Keychain (depth) = Llavero de macOS (depth)
 Maker = Maker
 Margin = Margen

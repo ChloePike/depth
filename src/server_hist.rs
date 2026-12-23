@@ -7,13 +7,15 @@
 //! show the past days the app was closed for. Kept per base for 10 minutes in memory, and per venue-market (plus one
 //! row for the base) on disk for the UTC day (the past days do not change within it but for a late backfill page): a
 //! chart opened again loads from the disk.
+//! Without a core server of one's own the same files come from the free public endpoint (`set_public`): one request per
+//! day of a base, answered from Cloudflare's edge, no key. Live data never comes from it.
 
 use anyhow::Context;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use depth_proto::hist::{BaseDay, Day};
+use depth_proto::hist::{BASE_MAGIC, BaseDay, Day, FP_MAGIC, Footprint, MAGIC};
 
 use crate::agg::OptStat;
 use crate::{Exchange, History, Kline, Market};
@@ -22,6 +24,29 @@ const DAY: i64 = 86_400_000;
 /// the server builds 7 days back (DCS_BACKFILL_DAYS)
 const DAYS: i64 = 7;
 const KEEP: Duration = Duration::from_secs(600);
+
+const PUBLIC_URL: &str = "https://data.depth.mtf.exchange/dhf";
+/// A base's day is a few MB; past this the answer is not one.
+const MAX_BUNDLE: usize = 64 << 20;
+static PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Settings > General > Data sources: history from the public endpoint when no core server is set up (the app's default;
+/// tools leave it off).
+pub fn set_public(on: bool) { PUBLIC.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+/// History may come from a server: the user's own, else the public endpoint. Cheap (the UI thread asks).
+pub fn on() -> bool { crate::relay::config().is_some() || PUBLIC.load(std::sync::atomic::Ordering::Relaxed) }
+
+enum Source { Relay(crate::relay::Config, crate::relay::Credential), Public }
+
+fn source() -> Option<Source> {
+    match crate::relay::config().and_then(|c| Some(Source::Relay(c, crate::relay::credential()?))) {
+        Some(s) => Some(s),
+        None => PUBLIC.load(std::sync::atomic::Ordering::Relaxed).then_some(Source::Public),
+    }
+}
+
+/// `on`, and the core server has its credential (reads the Keychain once: off the UI thread).
+pub fn ready() -> bool { source().is_some() }
 
 /// What one fetch of a base's past days gives: every venue-market's `History`, and the base-days (A15) as the option
 /// stats per minute and the signals the server fired (`BaseRows`, the disk cache's shape).
@@ -55,8 +80,8 @@ fn base_key(base: &str) -> String { format!("srv{CACHE_V}:{}:base:{}", base.to_u
 fn done_key(base: &str) -> String { format!("srv{CACHE_V}:{}:done:{}", base.to_uppercase(), today_ms()) }
 fn fetched_today(base: &str) -> bool { crate::db::hist_get(&done_key(base)).is_some() }
 
-/// The server's 1 m history of `base` on `ex` / `market` up to the start of today, or None (no relay configured, the
-/// server holds none, or it failed: the caller pages the venue as before). Today's recorded series come apart
+/// The server's 1 m history of `base` on `ex` / `market` up to the start of today, or None (no server in use, it
+/// holds none, or it failed: the caller pages the venue as before). Today's recorded series come apart
 /// (`today`), so a chart never waits for them.
 pub async fn days(ex: Exchange, market: Market, base: &str) -> Option<History> {
     if let Some(h) = crate::db::hist_get(&disk_key(base, ex, market)).and_then(|b| History::decode(&b)) { return Some(h) }
@@ -89,7 +114,7 @@ pub fn today_now(base: &str) -> Option<Arc<Fetched>> {
 }
 
 pub async fn today(base: &str) -> Option<Arc<Fetched>> {
-    crate::relay::config()?;
+    if !on() { return None }
     let slot = {
         let mut g = TODAY.lock().unwrap();
         let s = g.get_or_insert_with(Default::default).entry(base.to_uppercase()).or_default();
@@ -118,7 +143,7 @@ pub async fn base(base: &str) -> Option<BaseRows> {
 /// One fetch per base (shared by every venue, timeframe and the base rows asking meanwhile), kept 10 minutes; what
 /// it got goes to the disk cache per venue-market and per base for the UTC day.
 async fn fetched(base: &str) -> Option<Arc<Fetched>> {
-    crate::relay::config()?;
+    if !on() { return None }
     let slot = {
         let mut g = CACHE.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
@@ -166,8 +191,10 @@ fn rt() -> &'static tokio::runtime::Runtime {
 async fn on_rt(base: &str, from: i64, to: i64) -> anyhow::Result<Fetched> {
     let base = base.to_string();
     rt().spawn(async move {
-        let (cfg, cred) = (crate::relay::config().context("no relay")?, crate::relay::credential().context("no credential")?);
-        fetch(&cfg, &cred, &base, from, to).await
+        match source().context("no credential")? {
+            Source::Relay(cfg, cred) => fetch(&cfg, &cred, &base, from, to).await,
+            Source::Public => fetch_public(&base, from, to).await,
+        }
     }).await?
 }
 
@@ -204,14 +231,75 @@ async fn fetch(cfg: &crate::relay::Config, cred: &crate::relay::Credential, base
     // a `.fp.` link is a footprint file (A33), the rest symbol-days
     let gets = links.iter().map(|(ex, m, _, day, url)| { let (g, fp) = (get(url.clone()), url.contains(".fp.")); async move {
         let b = g.await?;
-        Some((*ex, *m, *day, if fp { of_fp(&depth_proto::hist::Footprint::decode(&b)?) } else { of_day(&Day::decode(&b)?) }))
+        Some((*ex, *m, *day, if fp { of_fp(&Footprint::decode(&b)?) } else { of_day(&Day::decode(&b)?) }))
     } });
     let bgets = base_links.iter().map(|(_, day, url)| { let g = get(url.clone()); async move { Some((*day, BaseDay::decode(&g.await?)?)) } });
     let (got, bgot) = tokio::join!(futures_util::future::join_all(gets), futures_util::future::join_all(bgets));
     crate::sys::append_log("history.log", &format!("{} {base} files {}..{}: links {} in {:.2} s, {} of {} files in {:.2} s\n", crate::now_ms(), from, to,
         links.len() + base_links.len(), t_links.as_secs_f64(), got.iter().flatten().count() + bgot.iter().flatten().count(), links.len() + base_links.len(), (t0.elapsed() - t_links).as_secs_f64()));
     let complete = got.iter().all(Option::is_some) && bgot.iter().all(Option::is_some);
-    let mut got: Vec<(Exchange, Market, i64, History)> = got.into_iter().flatten().collect();
+    Ok(merged(got.into_iter().flatten().collect(), bgot.into_iter().flatten().collect(), complete))
+}
+
+type SymbolDays = Vec<(Exchange, Market, i64, History)>;
+type BaseDays = Vec<(i64, BaseDay)>;
+
+async fn fetch_public(base: &str, from: i64, to: i64) -> anyhow::Result<Fetched> {
+    let base = base.to_uppercase();
+    // the endpoint serves plain names only: any other has no files there, which is an answer
+    if base.len() > 32 || !base.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) { return Ok(Fetched { complete: true, ..Fetched::default() }) }
+    let t0 = Instant::now();
+    let days = futures_util::future::join_all((from..to).step_by(DAY as usize).map(|day| { let base = &base; async move {
+        match public_day(base, day).await {
+            Ok(b) => Ok(b),
+            Err(_) => { tokio::time::sleep(Duration::from_secs(2)).await; public_day(base, day).await }
+        }
+    } })).await;
+    let (mut got, mut bgot, mut failed, mut bytes) = (vec![], vec![], 0, 0);
+    for d in &days {
+        match d.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|b| { bytes += b.len(); unbundle(b) }) {
+            Ok((g, b)) => { got.extend(g); bgot.extend(b) }
+            Err(e) => { failed += 1; eprintln!("[server history] {base}: {e:#}") }
+        }
+    }
+    crate::sys::append_log("history.log", &format!("{} {base} public {from}..{to}: {} files, {:.1} MB, {failed} of {} days failed, {:.2} s\n", crate::now_ms(),
+        got.len() + bgot.len(), bytes as f64 / 1e6, days.len(), t0.elapsed().as_secs_f64()));
+    Ok(merged(got, bgot, failed == 0))
+}
+
+/// One day of `base`, through Settings > Proxy as any other request; empty when the endpoint has none.
+async fn public_day(base: &str, day: i64) -> anyhow::Result<Vec<u8>> {
+    let date = crate::trade::okx::iso(day)[..10].replace('-', "");
+    let r = crate::ws::http().get(format!("{PUBLIC_URL}/{base}/{date}")).timeout(Duration::from_secs(60)).send().await?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND { return Ok(vec![]) }
+    let (mut r, mut b) = (r.error_for_status()?, vec![]);
+    while let Some(c) = r.chunk().await? {
+        if b.len() + c.len() > MAX_BUNDLE { anyhow::bail!("{date}: over {} MB", MAX_BUNDLE >> 20) }
+        b.extend_from_slice(&c);
+    }
+    Ok(b)
+}
+
+/// A bundle's symbol-days and footprints, and its base-days; a venue or kind of file this build does not know is skipped.
+fn unbundle(b: &[u8]) -> anyhow::Result<(SymbolDays, BaseDays)> {
+    let of = |s: &depth_proto::Symbol| Some((*Exchange::ALL.get(s.ex as usize)?, *crate::relay::MARKETS.get(s.market as usize)?));
+    let (mut got, mut bgot) = (vec![], vec![]);
+    for f in depth_proto::hist::bundle(b).context("bundle cut short")? {
+        if f.starts_with(MAGIC) {
+            let d = Day::decode(f).context("bad symbol-day")?;
+            if let Some((ex, m)) = of(&d.symbol) { got.push((ex, m, d.day, of_day(&d))) }
+        } else if f.starts_with(FP_MAGIC) {
+            let d = Footprint::decode(f).context("bad footprint")?;
+            if let Some((ex, m)) = of(&d.symbol) { got.push((ex, m, d.day, of_fp(&d))) }
+        } else if f.starts_with(BASE_MAGIC) {
+            let d = BaseDay::decode(f).context("bad base-day")?;
+            bgot.push((d.day, d));
+        }
+    }
+    Ok((got, bgot))
+}
+
+fn merged(mut got: SymbolDays, mut bgot: BaseDays, complete: bool) -> Fetched {
     got.sort_by_key(|g| g.2);
     let mut out = Fetched { complete, ..Fetched::default() };
     for (ex, m, _, h) in got {
@@ -227,18 +315,17 @@ async fn fetch(cfg: &crate::relay::Config, cred: &crate::relay::Credential, base
         o.algo.extend(h.algo);
         o.fp.extend(h.fp);
     }
-    let mut bgot: Vec<(i64, BaseDay)> = bgot.into_iter().flatten().collect();
     bgot.sort_by_key(|b| b.0);
     for (_, d) in &bgot { of_base_day(d, &mut out.base) }
     // the markets' base-days repeat a minute's option stats: one per minute
     out.base.opt.sort_by_key(|x| x.0);
     out.base.opt.dedup_by_key(|x| x.0);
     out.base.sig.sort_by_key(|x| x.0);
-    Ok(out)
+    out
 }
 
 /// A footprint file as History rows (A33).
-fn of_fp(f: &depth_proto::hist::Footprint) -> History {
+fn of_fp(f: &Footprint) -> History {
     let r = &f.rows;
     History { fp: (0..r.len()).map(|i| (r.t[i], r.v[0][i], r.v[1][i], r.v[2][i])).collect(), ..Default::default() }
 }
@@ -333,6 +420,32 @@ mod tests {
         let h = History::decode(&h.encode().unwrap()).unwrap();
         let bars = crate::agg::history_bars(&h);
         assert_eq!((bars[0].flow.ofi, bars[0].liq_long, bars[0].liq_short, bars[0].funding_h), (-0.5, 0.2, 0.3, Some(1e-5)));
+    }
+
+    #[test]
+    fn a_public_bundle_becomes_the_same_history() {
+        let sym = |ex: Exchange| depth_proto::Symbol { ex: ex as i32, market: 2, symbol: "BTCUSDT".into(), ..Default::default() };
+        let day = |d: i64, ex: Exchange, c: f64| {
+            let mut x = Day { day: d, symbol: sym(ex), ..Default::default() };
+            x.bar.push(d, [1.0, 2.0, 0.5, c, 10.0, 4.0]);
+            x.encode().unwrap()
+        };
+        let mut fp = Footprint { day: 0, symbol: sym(Exchange::Binance), ..Default::default() };
+        fp.rows.push(0, [1.5, 3.0, 1.0]);
+        let mut b = BaseDay { day: 0, market: 2, base: "BTC".into(), ..Default::default() };
+        b.opt.push(0, [0.45, -0.02]);
+        let mut unknown = Day { symbol: depth_proto::Symbol { ex: 999, ..sym(Exchange::Binance) }, ..Default::default() };
+        unknown.bar.push(0, [1.0; 6]);
+        let files = [day(DAY, Exchange::Binance, 1.5), day(0, Exchange::Binance, 1.0), day(0, Exchange::Okx, 7.0), fp.encode().unwrap(), b.encode().unwrap(), unknown.encode().unwrap(), b"NEW1....".to_vec()];
+        let wire: Vec<u8> = files.iter().flat_map(|f| (f.len() as u32).to_le_bytes().into_iter().chain(f.iter().copied())).collect();
+        let (got, bgot) = unbundle(&wire).unwrap();
+        let all = merged(got, bgot, true);
+        assert_eq!(all.venues.len(), 2);
+        let h = &all.venues[&(Exchange::Binance, Market::Perp)];
+        assert_eq!(h.klines.iter().map(|k| (k.t, k.c)).collect::<Vec<_>>(), [(0, 1.0), (DAY, 1.5)], "in day order");
+        assert_eq!((h.fp.as_slice(), all.base.opt.len()), (&[(0, 1.5, 3.0, 1.0)][..], 1));
+        assert!(unbundle(&wire[..wire.len() - 1]).is_err(), "cut short");
+        assert!(unbundle(&[]).unwrap().0.is_empty());
     }
 
     #[test]

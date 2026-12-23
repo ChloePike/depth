@@ -61,7 +61,7 @@ reach stays red in the status bar; the others keep working.
   Each cell has a pair button (first in its toolbar): pick another pair there and that cell shows it (perpetual)
   while the active cell keeps driving the header, book and order panel; clicking such a cell makes its pair the
   active one. Those cells show Binance's perpetual alone (no aggregate, heatmap or walls), as the cell's caption
-  says.
+  says; with a core server of your own they show every venue.
 
 **Indicators** (the *Indicators* menu; inputs such as MA lengths, Bollinger and RSI / MACD periods are
 edited inline; the legend's third row names each overlay with its current value)
@@ -250,7 +250,18 @@ strip; nothing is sent to an exchange. Switching it reconnects only the account,
 
 General (language, time zone, cache, order book, data sources) · Appearance (theme, accent, green-up /
 red-up, interface size, corner radius) · Trading (demo trading, routing, slippage and split limits,
-confirmation, fees per venue) · API Keys · About.
+confirmation, fees per venue) · API Keys · Hotkeys · Core Server · Scripts · About.
+
+**Chart history from the Depth server** (General, on by default): the past week of a coin's bars, order flow, book heatmap,
+liquidations and footprint in one download from a free public server, so the panes are not empty when Depth was closed.
+The server sees the coin's name and your IP address, no account, keys or orders; live data still comes from the exchanges.
+A coin it does not record, or a server that does not answer, falls back to the exchanges' own history. The request follows
+your proxy setting.
+
+**Core Server**: only for those who run their own. With its address and a credential, *Auto* keeps every venue direct and
+moves a slow or refused one to the server, *Relay* sends everything through it, *Direct* never uses it. *Trade through the
+core server* sends orders through its encrypted tunnel: the server passes on ciphertext it cannot read, and the exchange
+sees the server's IP, which your API key's whitelist must name.
 
 ## 9. Troubleshooting
 
@@ -259,7 +270,7 @@ confirmation, fees per venue) · API Keys · About.
 | A venue stays red | The exchange is unreachable from your network or region; the others keep working. |
 | *Rate limited, paused until …* | Depth paused that host after a rate-limit answer and resumes by itself. Don't restart repeatedly. |
 | Account data missing | Settings → API Keys → *Test*; check permissions and the IP restriction. |
-| Book heatmap empty on 4H / 1D | It is recorded live since launch; use 1m or wait. |
+| Book heatmap empty on 4H / 1D | Beyond the history server's coins it is recorded live since launch; use 1m or wait. |
 | A stock / commodity shows fewer venues than expected | The venue lists it under a name Depth does not know yet, or a different asset under the same name. Maintainers: `python3 scripts/aliases.py` regenerates the table. |
 | Crash or freeze | Attach `~/Library/Logs/Depth/panic.log` to a [bug report](https://github.com/ChloePike/depth/issues/new/choose) (remove anything personal). |
 

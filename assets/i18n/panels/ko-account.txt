@@ -78,7 +78,6 @@ Limit = 지정가
 Limit Close in Order Panel = 주문 패널에서 지정가 청산
 Liq. Price = 청산가
 Loading… = 불러오는 중…
-Local multi-exchange trading terminal. Runs entirely on this Mac: no relay, no server. = 로컬 멀티 거래소 트레이딩 터미널. 이 Mac에서만 실행되며 중계도 서버도 없습니다.
 macOS Keychain (depth) = macOS 키체인 (depth)
 Maker = 메이커
 Margin = 증거금

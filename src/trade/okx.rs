@@ -46,7 +46,7 @@ async fn inst(inst: &str) -> Result<Inst> {
 }
 
 /// OK-ACCESS-TIMESTAMP: ISO 8601 UTC with milliseconds, e.g. 2020-12-08T09:08:57.715Z
-fn iso(ms: i64) -> String {
+pub(crate) fn iso(ms: i64) -> String {
     let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // civil-from-days (H. Hinnant)

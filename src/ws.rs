@@ -735,7 +735,7 @@ mod tests {
     /// direct: a venue host missing from `VENUE_DOMAINS` would be refused by the server's tunnel in Relay mode.
     #[test]
     fn venue_hosts_are_all_listed() {
-        const DIRECT: &[&str] = &["gamma-api.polymarket.com", "api.alternative.me", "www.flowscan.xyz", "api.flossington.com", "bin.bnbstatic.com",
+        const DIRECT: &[&str] = &["gamma-api.polymarket.com", "api.alternative.me", "www.flowscan.xyz", "api.flossington.com", "bin.bnbstatic.com", "data.depth.mtf.exchange",
             "api.example.net", "hyperliquid.gitbook.io", "bybit-exchange.github.io", "127.0.0.1", "localhost", "1.2.3.4"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = vec![];

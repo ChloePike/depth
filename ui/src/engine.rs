@@ -1047,8 +1047,9 @@ impl Engine {
             }
         }
 
-        // relay mode (A15 / A16): the server's base-days behind the Iv / Skew panes and the signal feed
-        if depth::relay::config().is_some() {
+        // a server's history (the user's own or the public endpoint; A15 / A16): its base-days behind the Iv / Skew panes
+        // and the signal feed
+        if depth::server_hist::on() {
             let (agg, feed, base, ctx) = (self.agg.clone(), self.signals.clone(), self.base.clone(), ctx.clone());
             rt.spawn(async move {
                 // the heatmap minutes since 45 min ago straight from the relay's store: the last minutes before this start
@@ -2646,8 +2647,8 @@ fn recent_put(base: &str, k: (Exchange, Market, u32), h: &History) {
 type Late = Option<(Arc<Mutex<Agg>>, eframe::egui::Context)>;
 
 async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>, late: Late) -> History {
-    // A13 relay mode: the past days from the server's files, today (not built yet) from the venue
-    if depth::relay::config().is_some() && depth::relay::credential().is_some() {
+    // A13: the past days from a server's files, today (not built yet) from the venue
+    if depth::server_hist::ready() {
         let key = (ex, sub.market, tf);
         let step = tf as i64 * 60_000;
         let kept = recent_get(&sub.base, key);

@@ -363,7 +363,7 @@ pub async fn connect(endpoint: &str) -> Result<yawc::TcpWebSocket> {
     tokio::time::timeout(Duration::from_secs(10), b).await.context("connect timed out")?.context("WebSocket")
 }
 
-const MARKETS: [Market; 4] = [Market::Spot, Market::Margin, Market::Perp, Market::Option];
+pub(crate) const MARKETS: [Market; 4] = [Market::Spot, Market::Margin, Market::Perp, Market::Option];
 
 /// The quotes direct mode maps `BASE/USDT` to (CLAUDE.md quote mapping), best first.
 fn quotes(ex: Exchange) -> &'static [&'static str] {
