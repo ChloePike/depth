@@ -1,4 +1,4 @@
-//! Earn page (A40): where idle coins earn most. Relay mode reads the core server's CONTROL `Earn` (relay::Status.earn);
+//! Earn page: where idle coins earn most. Relay mode reads the core server's CONTROL `Earn` (relay::Status.earn);
 //! direct mode scans the venues itself on a one-thread runtime while the page is open (offers every 5 min, networks
 //! every 6 h, public sources plus the Keychain's read keys). Shows the best split of an amount over the low-risk
 //! offers (venue cap, `earn::allocate`), every offer of the coin, and the cheapest route between venues for the
@@ -34,7 +34,7 @@ pub struct EarnView {
     rt: Option<tokio::runtime::Runtime>,
 }
 
-/// A41: the Settings > API Keys "Earn" tab: the keys the core server holds and the form to give it one (never saved here:
+/// The Settings > API Keys "Earn" tab: the keys the core server holds and the form to give it one (never saved here:
 /// sealed to the server, the fields cleared on send). The hosted list is asked once per `reset`.
 #[derive(Default)]
 pub struct HostedKeys { form: KeyForm, hosted: Arc<Mutex<Hosted>> }
@@ -80,7 +80,7 @@ impl HostedKeys {
     pub fn reset(&mut self) { self.hosted.lock().unwrap().asked = false; }
 }
 
-/// A41: one Earn-only key typed for the server (Binance, Bybit, OKX).
+/// One Earn-only key typed for the server (Binance, Bybit, OKX).
 #[derive(Default)]
 struct KeyForm { venue: usize, key: String, secret: String, pass: String }
 
@@ -88,7 +88,7 @@ struct KeyForm { venue: usize, key: String, secret: String, pass: String }
 #[derive(Default)]
 struct Hosted { venues: Vec<Exchange>, said: String, busy: bool, asked: bool }
 
-/// The venues the core server admits keys of (A41 stage 1).
+/// The venues the core server admits keys of.
 const HOST_VENUES: [Exchange; 3] = [Exchange::Binance, Exchange::Bybit, Exchange::Okx];
 
 /// A keys-socket call off the UI thread: `ops` empty = list. The result lands in `h` and repaints.

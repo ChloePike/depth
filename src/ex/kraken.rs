@@ -322,13 +322,13 @@ async fn perp_history(sym: &str, tf: u32, res: &str, start: i64, end: i64, bars:
 }
 
 
-// ---- full market (design phase 3c): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// one connection's symbols: what `dynamic` subscribes at every (re)connect, so additions append here AND are sent
 type List = Arc<Mutex<Vec<Arc<str>>>>;
-const SPOT_PER_CONN: usize = 230; // 1344 online pairs / 6 sockets (design 3.1)
+const SPOT_PER_CONN: usize = 230; // 1344 online pairs / 6 sockets
 const PERP_PER_CONN: usize = 110; // 209 PF_ products / 2 sockets
-const SPOT_DEPTH: usize = 25; // design 3: "book 25 list"
+const SPOT_DEPTH: usize = 25; // levels of the book channel
 const SPOT_KINDS: &[&str] = &["trade", "bbo", "book"];
 const PERP_KINDS: &[&str] = &["trade", "liq", "book", "bbo", "mark", "oi"];
 const FUT_API: &str = "https://futures.kraken.com/derivatives/api/v3";

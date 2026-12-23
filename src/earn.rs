@@ -407,7 +407,7 @@ fn best<'a, T>(from: &'a [T], to: &'a [T], c: impl Fn(&T) -> &Chain, amount: f64
     }).filter(|x| x.2.is_finite()).min_by(|x, y| x.2.total_cmp(&y.2))
 }
 
-// ---------------------------------------------------------------- relay form (A40)
+// ---------------------------------------------------------------- relay form
 
 /// A network as the relay sends it: the chain, its group (`Nets::group`) and whether the server avoids it.
 #[derive(Clone, Debug)]

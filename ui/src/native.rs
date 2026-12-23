@@ -247,7 +247,7 @@ impl App {
                 // the account streams restart on the other account; market connections stay
                 if self.prefs.demo != was_demo { self.eng.set_demo(self.prefs.demo); }
                 // every stream reconnects through the new route now; private ones re-snapshot
-                // A20: the account streams reconnect through (or off) the trading tunnel; REST follows at once
+                // the account streams reconnect through (or off) the trading tunnel; REST follows at once
                 if old != (self.prefs.proxy, self.prefs.proxy_url.clone()) || old_tunnel != tunnel(&self.prefs) {
                     self.pending_restart = true;
                     self.eng.restart_streams();
@@ -256,7 +256,7 @@ impl App {
                 // relay mode or its server changed: market data reconnects (the engine reads depth::relay::config)
                 if old_relay != relay(&self.prefs) { self.pending_restart = true; }
             }
-            // the relay credential (A14, it holds the user's private key): Keychain only, never settings.json or a log
+            // the relay credential (it holds the user's private key): Keychain only, never settings.json or a log
             "relay_credential" => {
                 let s = s("credential");
                 depth::relay::Credential::parse(&s).map_err(|e| format!("{e:#}"))?;

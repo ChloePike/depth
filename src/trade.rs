@@ -82,7 +82,7 @@ pub const KEY_VENUES: [Exchange; 9] = [Exchange::Bybit, Exchange::Binance, Excha
 
 fn kc_account(ex: Exchange, what: &str) -> String { format!("{}-{what}{}", venue(ex), if testnet() { "-testnet" } else { "" }) }
 
-/// What a key is for (A41). Trade: the terminal's (Keychain "<venue>-key" ...). Withdraw: the client's cross-venue
+/// What a key is for. Trade: the terminal's (Keychain "<venue>-key" ...). Withdraw: the client's cross-venue
 /// withdrawals for Earn ("<venue>-wd-key" ...), apart from the trade key so that neither alone can both trade and move
 /// coins out. A third kind, the Earn key, is never stored here: it is sealed to the core server (relay::keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

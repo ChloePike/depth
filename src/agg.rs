@@ -159,7 +159,7 @@ fn band_of(v: &[(f64, f64)], lo: f64, hi: f64) -> &[(f64, f64)] {
 /// like Hyperliquid's sig-figs switch), which is a reset, not flow.
 pub fn book_flow(old: &Book, new: &Book) -> Option<Flow> { flow(&Levels::all(old), new) }
 
-/// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard (A15)
+/// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard
 /// both feed `book_flow` through here, so the stored series is the client's.
 pub fn apply_flow(book: &mut Book, snapshot: bool, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
     if !snapshot { return delta_flow(book, bids, asks) }
@@ -423,7 +423,7 @@ pub fn bar_update(b: &mut Bar, px: f64, qty: f64, side: Side) {
 pub struct Level { pub px: f64, pub qty: f64, pub by: Vec<(Exchange, f64)> }
 
 /// One-second snapshots of the aggregated book, binned by price, for the chart background; in relay mode also
-/// the core server's recorded minutes (A15), one column per minute.
+/// the core server's recorded minutes, one column per minute.
 #[derive(Default)]
 pub struct Heatmap {
     pub bin: f64,
@@ -437,7 +437,7 @@ pub struct Heatmap {
 }
 
 impl Heatmap {
-    /// A15 (relay mode): one venue's recorded heatmap minute `t`, `qty[i]` resting at (lo + i) * bin in the venue's
+    /// relay mode: one venue's recorded heatmap minute `t`, `qty[i]` resting at (lo + i) * bin in the venue's
     /// quote (`k` = its USDT factor), summed into the market's minute on this heatmap's bin (taken from the first
     /// recorded minute when no live sample has fixed one). Merge rule: the server's minute replaces the app's own 1 s
     /// samples of that minute, so only the forming minute (and every minute in direct mode) is the app's own.
@@ -711,7 +711,7 @@ fn combine(venues: Vec<(f64, Vec<&Bar>)>) -> Vec<Bar> {
 
 
 /// Traded volume per 1-minute bar and price bin, taker buys and sells apart (footprint charts).
-/// Live, plus in relay mode the server's footprint files (A33): venues publish no per-trade history. `bin` is fixed at
+/// Live, plus in relay mode the server's footprint files: venues publish no per-trade history. `bin` is fixed at
 /// the first trade (about 1 bp of price); a server row's price lands in this bin.
 #[derive(Default)]
 pub struct Footprint {
@@ -728,7 +728,7 @@ impl Footprint {
         if !(px > 0.0 && qty > 0.0) { return; }
         if self.bin <= 0.0 { self.bin = nice(px * 1e-4); }
         let t = ts.div_euclid(BAR_MS) * BAR_MS;
-        // an older minute (the server's history, A33, after live trades of another venue) goes in its place
+        // an older minute (the server's history, after live trades of another venue) goes in its place
         let i = match self.bars.binary_search_by_key(&t, |b| b.0) {
             Ok(i) => i,
             Err(i) => {
@@ -867,7 +867,7 @@ impl Agg {
         match &m.ev {
             Event::OptStat { iv30, rr25 } => { self.add_opt_hist([(m.ts.div_euclid(BAR_MS) * BAR_MS, OptStat { iv30: *iv30, rr25: *rr25 })]); return }
             Event::Signal { .. } => return, // the engine's signal feed takes it off the same Tx
-            Event::Ticker { .. } => return, // A29: the venue's 24 h ticker is for the picker / scanner (server snapshot), not the chart
+            Event::Ticker { .. } => return, // the venue's 24 h ticker is for the picker / scanner (server snapshot), not the chart
             _ => {}
         }
         if m.market == Market::Option { return self.on_option(m); }
@@ -999,7 +999,7 @@ impl Agg {
             }
             Event::Orders { bids, asks } => { l3.entry((ex, mk)).or_default().exact_snapshot(bids, asks, ts); }
             Event::OrderFill { id, qty } => { if let Some(b) = l3.get_mut(&(ex, mk)) { b.exact_fill(*id, *qty, ts); } }
-            // relay mode (A15): the server's closed minute replaces what this app summed from the relayed book
+            // relay mode: the server's closed minute replaces what this app summed from the relayed book
             // updates of the same minute (one source per minute, never both); the cross-venue bar moves by the
             // difference. The forming minute stays the app's own until its record arrives.
             Event::Flow { flow } => {
@@ -1314,7 +1314,7 @@ impl Agg {
 
     /// Returns the open time of the last history minute kept (i64::MIN if none).
     /// The server's recorded heatmap minutes, algo detections and footprint rows (relay mode) behind the live ones: from
-    /// the past days at seeding, and from today's files whenever they arrive (`server_hist::today`, A32 / A33).
+    /// the past days at seeding, and from today's files whenever they arrive (`server_hist::today`).
     pub fn add_recorded(&mut self, ex: Exchange, market: Market, h: &History) {
         let k = self.usdt(ex, market);
         self.fold_flow(ex, market, h);
@@ -1643,7 +1643,7 @@ mod tests {
         let all = f.range(0, 180_000);
         assert_eq!((all[&10000], all[&10002]), ((2.0, 2.0), (3.0, 0.0)));
         assert!(f.range(120_000, 180_000).get(&10000).is_none());
-        // A33: an older minute (the server's history after live trades) is inserted in order, not dropped
+        // an older minute (the server's history after live trades) is inserted in order, not dropped
         f.add(0, 100.0, 4.0, Side::Sell);
         assert_eq!(f.bars.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 60_000, 120_000]);
         assert_eq!(f.bars[0].1[&10000], (0.0, 4.0));
@@ -1674,7 +1674,7 @@ mod tests {
         out
     }
 
-    /// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard (A15)
+    /// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard
     /// both feed `book_flow` through here, so the stored series is the client's.
     fn apply_flow_ref(book: &mut Book, snapshot: bool, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
         // 2x the band so the trimmed copy still reaches past the band edge
@@ -2347,7 +2347,7 @@ mod tests {
         assert!(!a.fold_today(ex, mk, &today));
     }
 
-    /// Relay mode (A5 / A15): the server's record of a closed minute replaces what the app summed from the relayed
+    /// Relay mode: the server's record of a closed minute replaces what the app summed from the relayed
     /// stream for that minute (never added to it), the cross-venue bar moves by the difference, and the forming minute
     /// stays the app's own.
     #[test]

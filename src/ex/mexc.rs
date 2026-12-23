@@ -210,7 +210,7 @@ fn fnum(m: &[(u64, Pb)], n: u64) -> f64 {
     m.iter().find_map(|(k, v)| match v { Pb::B(s) if *k == n => std::str::from_utf8(s).ok()?.parse().ok(), _ => None }).unwrap_or(f64::NAN)
 }
 
-// ---- full market (design phase 3d): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 const EDGE: &str = "wss://contract.mexc.com/edge";
 const SPOT_WS: &str = "wss://wbs-api.mexc.com/ws";

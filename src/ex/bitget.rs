@@ -95,7 +95,7 @@ struct BgRow<'a> {
     #[serde(borrow, default, rename = "fundingRate")] funding: Option<&'a RawValue>,
     #[serde(borrow, default, rename = "nextFundingTime")] next_funding: Option<&'a RawValue>,
     #[serde(borrow, default, rename = "holdingAmount")] oi: Option<&'a RawValue>,
-    // A29: the ticker's 24 h fields
+    // the ticker's 24 h fields
     #[serde(borrow, default, rename = "lastPr")] last: Option<&'a RawValue>,
     #[serde(borrow, default, rename = "open24h")] open24h: Option<&'a RawValue>,
     #[serde(borrow, default, rename = "high24h")] high24h: Option<&'a RawValue>,
@@ -130,7 +130,7 @@ fn ticker(e: &Emit, sym: &Arc<str>, ts: i64, d: &BgRow, hours: Option<f64>) {
     e.send_arc(sym, ts, Event::Mark { mark: rnum(d.mark), index: ropt(d.index), funding: ropt(d.funding).zip(hours).map(|(r, h)| r / h), next_funding_ms: next });
     // holdingAmount is open interest in base coin
     e.send_arc(sym, ts, Event::OpenInterest { oi: rnum(d.oi), oi_usd: None });
-    // A29: the venue's own 24 h ticker (baseVolume / quoteVolume are the rolling 24 h)
+    // the venue's own 24 h ticker (baseVolume / quoteVolume are the rolling 24 h)
     if d.last.is_some() {
         e.send_arc(sym, ts, Event::Ticker { last: rnum(d.last), open24h: rnum(d.open24h), high: rnum(d.high24h), low: rnum(d.low24h), vol: rnum(d.base_vol), quote_vol: rnum(d.quote_vol) });
     }
@@ -281,7 +281,7 @@ async fn all(urls: Vec<String>) -> anyhow::Result<Vec<Value>> {
     futures_util::stream::iter(urls).map(get).buffered(4).try_collect().await
 }
 
-// ---- full market (design phase 3a): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// symbol -> funding interval in hours (perp, None when unknown / spot); membership = known symbol, read per frame
 type Table = Arc<RwLock<HashMap<Arc<str>, Option<f64>>>>;
@@ -290,7 +290,7 @@ type List = Arc<Mutex<Vec<Arc<str>>>>;
 /// mark and oi come from `poll_tickers` (REST: the core server announces them, its REST_KINDS)
 const PERP_KINDS: &[&str] = &["trade", "book", "bbo"];
 const SPOT_KINDS: &[&str] = &["trade", "book", "bbo"];
-/// subscribe args per connection at tail cost (design 3.1); the venue allows 1,000 and drops lagging clients
+/// subscribe args per connection at tail cost; the venue allows 1,000 and drops lagging clients
 const PER_CONN: usize = 350;
 /// args per subscribe message, sent 300 ms apart: 4 messages per connect, far under 10 msg/s with the ping
 const ARGS_PER_MSG: usize = 100;
@@ -340,7 +340,7 @@ fn tokenized_stock(base: &str) -> bool { base.len() > 1 && base.starts_with('r')
 
 fn arg(market: Market, channel: &str, inst: &str) -> Value { json!({"instType": inst_type(market), "channel": channel, "instId": inst}) }
 
-/// books15 snapshots for the tail (their top is its bbo, A31), the 500-level diff `books` plus the real-time `books1`
+/// books15 snapshots for the tail (their top is its bbo), the 500-level diff `books` plus the real-time `books1`
 /// (its bbo) for tier-A perps
 fn sub_args(market: Market, list: &[Arc<str>], tier_a: &std::collections::HashSet<Arc<str>>) -> Vec<Value> {
     // ponytail: tier A adds a books1 arg per symbol on top of PER_CONN (<= 116 over 350, venue cap 1,000)
@@ -386,7 +386,7 @@ fn conn(e: &Emit, i: usize, symbols: Vec<Arc<str>>, table: &Table, tier_a: &Tier
 }
 
 /// One symbol's book state on a full-market socket: the last applied `books` seq (None while waiting for a snapshot
-/// after a gap) and the last top of its books15 snapshots (the tail's Bbo, A31; tier A has books1).
+/// after a gap) and the last top of its books15 snapshots (the tail's Bbo; tier A has books1).
 #[derive(Default)]
 struct Bk { seq: Option<i64>, top: crate::ex::Top }
 
@@ -430,7 +430,7 @@ fn on_all(e: &Emit, table: &HashMap<Arc<str>, Option<f64>>, books: &mut HashMap<
                 e.send_arc(sym, ts, Event::Bbo { bid: b.0, bid_qty: b.1, ask: a.0, ask_qty: a.1 });
             },
             "ticker" => {
-                // the venue pushes a ticker every ~100 ms per symbol: Mark + OI at most once a second (design 1.2 cadence)
+                // the venue pushes a ticker every ~100 ms per symbol: Mark + OI at most once a second
                 if last.get(sym).is_some_and(|l| ts - l < 1000) { continue }
                 last.insert(sym.clone(), ts);
                 ticker(e, sym, ts, d, hours);
@@ -480,7 +480,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
     Handle { add, remove: None, tasks }
 }
 
-/// A35: every perp's mark, index, funding, OI and 24 h ticker from one REST call every 2 s. The ticker channel pushed
+/// Every perp's mark, index, funding, OI and 24 h ticker from one REST call every 2 s. The ticker channel pushed
 /// 2,274 frames (1.3 MB) a second for 247 symbols, 46% of the venue's inbound frames, 9 of 10 dropped unread
 /// (2026-11-04); the cadence goes from 1 s to 2 s. Rows of symbols not streamed are skipped.
 fn emit_tickers(e: &Emit, table: &HashMap<Arc<str>, Option<f64>>, body: &str) -> anyhow::Result<()> {
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(perp.matches("\"books\"").count(), 2);
         assert_eq!(perp.matches("\"books1\"").count(), 2, "tier A: real-time bbo");
         assert_eq!(perp.matches("\"books15\"").count(), 114);
-        assert_eq!(perp.matches("\"ticker\"").count(), 0, "A35: from REST");
+        assert_eq!(perp.matches("\"ticker\"").count(), 0, "from REST");
         assert_eq!((860usize.div_ceil(per_conn(Market::Perp)), 3584usize.div_ceil(per_conn(Market::Spot))), (5, 21));
     }
 
@@ -620,7 +620,7 @@ mod tests {
         assert!(sent.iter().all(|s| s["args"] == json!([{"instType": "USDT-FUTURES", "channel": "books", "instId": "A"}])));
     }
 
-    /// A31: a tier-A `books` snapshot then deltas (the captured shape) emit no Bbo (its books1 does); a books15 tail
+    /// a tier-A `books` snapshot then deltas (the captured shape) emit no Bbo (its books1 does); a books15 tail
     /// push repeats its Bbo only when the top moved; the per-base `on_msg` still reads `books1`
     #[test]
     fn bbo_derived_from_books() {
@@ -662,7 +662,7 @@ mod tests {
         assert!(matches!(&m[..], [Msg { ev: Event::Bbo { bid: 100.0, ask_qty: 2.0, .. }, .. }]));
     }
 
-    /// A35: the captured REST row -> Mark (funding per hour, the next 8 h boundary), OI, the 24 h ticker; a symbol not
+    /// the captured REST row -> Mark (funding per hour, the next 8 h boundary), OI, the 24 h ticker; a symbol not
     /// streamed is skipped
     #[test]
     fn rest_tickers_emit_mark_oi_ticker() {

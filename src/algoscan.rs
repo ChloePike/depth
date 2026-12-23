@@ -34,7 +34,7 @@ pub struct Iceberg { pub ex: Exchange, pub market: Market, pub bid: bool, pub px
 #[derive(Default)]
 struct Ice { px: f64, traded: f64, shown_max: f64, fills: u32, first: i64, last: i64 }
 
-/// One detection as the core server records it (A15 `Algo`, `hist::Day.algo`): a slicer (`clip`: `qty` each,
+/// One detection as the core server records it (`Algo`, `hist::Day.algo`): a slicer (`clip`: `qty` each,
 /// `count` prints `period_ms` apart) or an iceberg (`qty` traded while never showing more than `shown_max`; `buy` =
 /// a resting bid). The server keeps no per-print points, so a recorded clip has none (`Clip.pts` empty).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -99,7 +99,7 @@ impl Scan {
         self.found = found;
     }
 
-    /// The core server's detections of one venue (A15): a key's newest record wins (an algo still running is
+    /// The core server's detections of one venue: a key's newest record wins (an algo still running is
     /// re-reported with a later `last`); those past the bar window go.
     pub fn record(&mut self, ex: Exchange, market: Market, now: i64, rows: &[AlgoHist]) {
         for a in rows.iter().filter(|a| a.last >= now - RECORDED_MS) {

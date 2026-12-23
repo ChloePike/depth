@@ -135,7 +135,7 @@ struct LtStats<'a> {
     #[serde(borrow, default)] mark_price: Option<&'a RawValue>, #[serde(borrow, default)] index_price: Option<&'a RawValue>,
     #[serde(borrow, default)] open_interest: Option<&'a RawValue>, #[serde(borrow, default)] current_funding_rate: Option<&'a RawValue>,
     #[serde(default)] funding_timestamp: Option<i64>,
-    // A29: the 24 h fields (daily_price_change in percent)
+    // the 24 h fields (daily_price_change in percent)
     #[serde(borrow, default)] last_trade_price: Option<&'a RawValue>, #[serde(borrow, default)] daily_price_change: Option<&'a RawValue>,
     #[serde(borrow, default)] daily_price_high: Option<&'a RawValue>, #[serde(borrow, default)] daily_price_low: Option<&'a RawValue>,
     #[serde(borrow, default)] daily_base_token_volume: Option<&'a RawValue>, #[serde(borrow, default)] daily_quote_token_volume: Option<&'a RawValue>,
@@ -204,7 +204,7 @@ fn stats_msgs(m: &LtStats, ts: i64, emit: &mut impl FnMut(i64, Event)) {
     // open_interest here is USD notional (orderBookDetails gives coins); convert at mark
     let oi_usd = rnum(m.open_interest);
     if mark > 0.0 { emit(ts, Event::OpenInterest { oi: oi_usd / mark, oi_usd: Some(oi_usd) }); }
-    // A29: the venue's own 24 h ticker; the change % turned back into the price 24 h ago
+    // the venue's own 24 h ticker; the change % turned back into the price 24 h ago
     let (last, chg) = (rnum(m.last_trade_price), rnum(m.daily_price_change));
     if last > 0.0 {
         let open24h = if chg.is_finite() && chg > -100.0 { last / (1.0 + chg / 100.0) } else { f64::NAN };
@@ -244,7 +244,7 @@ fn on_msg(e: &Emit, sym: &str, st: &mut (Option<i64>, Book), gap: &Notify, f: Fr
     }
 }
 
-// ---- full market (design phase 3f): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// market_id -> the universe's Arc, read per frame; additions insert
 type Table = Arc<RwLock<HashMap<i64, Arc<str>>>>;
@@ -413,7 +413,7 @@ fn on_all(e: &Emit, table: &HashMap<i64, Arc<str>>, l3: &HashSet<i64>, books: &m
     let mut emit = |ts, ev| e.send_arc(sym, ts, ev);
     match v.ty {
         // "subscribed/trade" is 50 rows of history: skipped (CVD double count)
-        // the maker's OrderFill too for the L3 markets (A17 (5)): keeps their Orders snapshots exact in between
+        // the maker's OrderFill too for the L3 markets: keeps their Orders snapshots exact in between
         "update/trade" => trade_msgs(&v, ts, l3.contains(&id), &mut emit),
         "subscribed/order_book" => {
             let Some(b) = &v.order_book else { return true };
@@ -440,7 +440,7 @@ fn on_all(e: &Emit, table: &HashMap<i64, Arc<str>>, l3: &HashSet<i64>, books: &m
 
 /// Whole Lighter perp market: data sockets of PER_CONN markets (trade + order_book each) and one socket for
 /// `market_stats/all` (mark / index / funding / OI of every market), all subscribing through one paced queue.
-/// L3 (A17 (5)) for the first L3_MARKETS tier-A markets: `Orders` by REST in turn (`poll_l3`), `OrderFill` from their
+/// L3 for the first L3_MARKETS tier-A markets: `Orders` by REST in turn (`poll_l3`), `OrderFill` from their
 /// trades. The universe carries no market ids: one orderBooks call inside the task resolves them.
 pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: Tx, conn_tx: ConnTx) -> Handle {
     if market != Market::Perp { return Handle::empty() }

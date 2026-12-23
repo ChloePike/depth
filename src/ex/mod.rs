@@ -38,7 +38,7 @@ impl Odd {
 /// The first `n` chars of a frame for a log line
 pub fn head(t: &str, n: usize) -> &str { t.char_indices().nth(n).map_or(t, |(i, _)| &t[..i]) }
 
-/// A31: on the full-market path bbo comes from the book the venue already streams, not from a top-of-book channel (those
+/// On the full-market path bbo comes from the book the venue already streams, not from a top-of-book channel (those
 /// were ~40% of the collector's inbound messages). The last top emitted per symbol: `update` returns the Bbo to emit when
 /// the top (best bid / ask with sizes) differs from the last one and is sane (both sides, bid < ask), else None.
 #[derive(Default)]
@@ -122,7 +122,7 @@ pub fn spawn_option_stats(ex: Exchange, base: &str, tx: Tx) -> Vec<JoinHandle<()
 }
 
 /// 24 h turnover (quote units) and last price per venue symbol, from one all-ticker request through the governor
-/// (the core server's universe filter, A22). Empty for a venue without one here: no filter there.
+/// (the core server's universe filter). Empty for a venue without one here: no filter there.
 pub async fn turnover(ex: Exchange, market: Market) -> anyhow::Result<std::collections::HashMap<String, (f64, f64)>> {
     use serde_json::Value;
     let num = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()).unwrap_or(0.0);
@@ -201,7 +201,7 @@ pub fn spawn_all(ex: Exchange, market: Market, universe: Vec<Instrument>, tier_a
     }
 }
 
-/// Which of a connection's symbols also carry order counts (A17: tier A); see `conn_events`.
+/// Which of a connection's symbols also carry order counts (tier A); see `conn_events`.
 pub(crate) type CountsOf = Arc<dyn Fn(&Arc<str>) -> bool + Send + Sync>;
 
 /// A connection's Up / Down, plus the same for its `counts` subset as "<name> counts" with kind "counts": kinds are

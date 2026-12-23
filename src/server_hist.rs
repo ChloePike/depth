@@ -1,9 +1,9 @@
-//! A13: chart history from the core server. In relay mode (an endpoint and a credential set) the past days of a base
+//! Chart history from the core server. In relay mode (an endpoint and a credential set) the past days of a base
 //! come from the server's built symbol-day files (object storage behind the server's signed links, handed out by the relay)
 //! instead of paging every venue's REST: one small request for the links, then a few files, the same for every venue
 //! and timeframe of the chart, and no venue refuses this machine's region. Today (not built yet) still comes from the
-//! venue, as before. The symbol-days carry the server's own series too (A15: book flow, heatmap, liquidations, algo
-//! detections, predicted funding) and the base-days (A15 / A16) the option stats and signals, so the panes of relay mode
+//! venue, as before. The symbol-days carry the server's own series too (book flow, heatmap, liquidations, algo
+//! detections, predicted funding) and the base-days the option stats and signals, so the panes of relay mode
 //! show the past days the app was closed for. Kept per base for 10 minutes in memory, and per venue-market (plus one
 //! row for the base) on disk for the UTC day (the past days do not change within it but for a late backfill page): a
 //! chart opened again loads from the disk.
@@ -21,7 +21,7 @@ use crate::agg::OptStat;
 use crate::{Exchange, History, Kline, Market};
 
 const DAY: i64 = 86_400_000;
-/// the server builds 7 days back (DCS_BACKFILL_DAYS)
+/// the server builds 7 days back
 const DAYS: i64 = 7;
 const KEEP: Duration = Duration::from_secs(600);
 
@@ -50,7 +50,7 @@ fn source() -> Option<Source> {
 /// `on`, and the core server has its credential (reads the Keychain once: off the UI thread).
 pub fn ready() -> bool { source().is_some() }
 
-/// What one fetch of a base's past days gives: every venue-market's `History`, and the base-days (A15) as the option
+/// What one fetch of a base's past days gives: every venue-market's `History`, and the base-days as the option
 /// stats per minute and the signals the server fired (`BaseRows`, the disk cache's shape).
 #[derive(Default)]
 pub struct Fetched { pub venues: HashMap<(Exchange, Market), History>, pub base: BaseRows, pub complete: bool }
@@ -229,7 +229,7 @@ async fn fetch(cfg: &crate::relay::Config, cred: &crate::relay::Credential, base
         let once = || async { http.get(url.as_str()).send().await.ok()?.error_for_status().ok()?.bytes().await.ok() };
         match once().await { Some(b) => Some(b), None => once().await }
     } };
-    // a `.fp.` link is a footprint file (A33), the rest symbol-days
+    // a `.fp.` link is a footprint file, the rest symbol-days
     let gets = links.iter().map(|(ex, m, _, day, url)| { let (g, fp) = (get(url.clone()), url.contains(".fp.")); async move {
         let b = g.await?;
         Some((*ex, *m, *day, if fp { of_fp(&Footprint::decode(&b)?) } else { of_day(&Day::decode(&b)?) }))
@@ -326,7 +326,7 @@ fn merged(mut got: SymbolDays, mut bgot: BaseDays, complete: bool) -> Fetched {
     out
 }
 
-/// A footprint file as History rows (A33).
+/// A footprint file as History rows.
 fn of_fp(f: &Footprint) -> History {
     let r = &f.rows;
     History { fp: (0..r.len()).map(|i| (r.t[i], r.v[0][i], r.v[1][i], r.v[2][i])).collect(), ..Default::default() }

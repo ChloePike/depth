@@ -26,7 +26,7 @@ pub(super) async fn bybit(k: &Keys, get: bool, path: &str, params: Value) -> Res
     let st = r.status().as_u16();
     let body = r.text().await?;
     // a 403 is an IP ban (note_limit pauses the host) or CloudFront's country block of a US exit, which is no limit:
-    // it is a geo refusal (the account calls of that machine need the core server's trade tunnel, A20)
+    // it is a geo refusal (the account calls of that machine need the core server's trade tunnel)
     ws::note_limit(&url, st, None, &body);
     if body.contains("country") { ws::note_geo(&url, st) }
     let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("bybit {path}: HTTP {st}: {}", &body[..body.len().min(200)]))?;

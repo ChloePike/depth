@@ -370,7 +370,7 @@ fn spot_instruments(info: &Value) -> Vec<Instrument> {
 }
 
 /// One kind of socket. Perp: `/public` carries books (+ tier-A bookTicker), `/market` trades; one socket for the
-/// all-market streams. Spot: trade and book (+ tier-A bookTicker) of each symbol on one socket. A31: the tail's bbo is
+/// all-market streams. Spot: trade and book (+ tier-A bookTicker) of each symbol on one socket. The tail's bbo is
 /// the top of its 20-level snapshots (no `!bookTicker`, which is 5 s stale; no tail `{s}@bookTicker`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Role { Public, Market, MarketAll, Spot, SpotAll }
@@ -394,7 +394,7 @@ impl Role {
             Role::Market => &["trade"],
             Role::MarketAll => &["mark", "liq"],
             Role::Spot => &["trade", "bbo", "book"],
-            // A29: the 24 h ticker is folded into the server's snapshot, never stored: no coverage kind
+            // the 24 h ticker is folded into the server's snapshot, never stored: no coverage kind
             Role::SpotAll => &[],
         }
     }
@@ -413,7 +413,7 @@ fn streams_for(role: Role, lower: &str, tier: bool) -> Vec<String> {
         Role::Market => vec![format!("{lower}@aggTrade")],
         Role::Spot if tier => vec![format!("{lower}@trade"), format!("{lower}@bookTicker"), format!("{lower}@depth@100ms")],
         Role::Spot => vec![format!("{lower}@trade"), format!("{lower}@depth20@100ms")],
-        // A29: !miniTicker@arr = every symbol's 24 h ticker that changed, once a second, no weight
+        // !miniTicker@arr = every symbol's 24 h ticker that changed, once a second, no weight
         Role::MarketAll => vec!["!markPrice@arr@1s".into(), "!forceOrder@arr".into(), "!miniTicker@arr".into()],
         Role::SpotAll => vec!["!miniTicker@arr".into()],
     }
@@ -508,7 +508,7 @@ fn up_event(role: Role, name: &Arc<str>, syms: Arc<[Arc<str>]>, recv: i64) -> Co
 
 /// Streams the whole universe of Binance perps or spot: per-symbol streams on sockets filled in instrument order,
 /// all-market streams on their own sockets, tier-A diff books resynced per symbol, perp OI / long-short / funding
-/// intervals over REST at the cadences of design A8.
+/// intervals over REST.
 pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: Tx, conn_tx: ConnTx) -> Handle {
     if !matches!(market, Market::Perp | Market::Spot) || universe.is_empty() { return Handle::empty() }
     let ctx = Arc::new(Ctx { e: Emit { ex: Exchange::Binance, market, tx }, table: Default::default(), tier_a, conn_tx, odd: Default::default() });
@@ -523,7 +523,7 @@ pub fn spawn_all(market: Market, universe: Vec<Instrument>, tier_a: TierA, tx: T
     let (remove, rm_rx) = unbounded_channel();
     let mut tasks = vec![tokio::spawn(add_task(ctx.clone(), conns, rx, rm_rx))];
     if market == Market::Perp {
-        // A8: ~8.5 req/s of weight-1 calls, spaced evenly
+        // ~8.5 req/s of weight-1 calls, spaced evenly
         let (m, h) = (Duration::from_secs(60), Duration::from_secs(3600));
         tasks.extend([
             tokio::spawn(cadence(ctx.clone(), "oi", m / 2, true, |e, s| async move {
@@ -590,7 +590,7 @@ async fn funding_refresh(ctx: Arc<Ctx>) {
 async fn add_task(ctx: Arc<Ctx>, mut conns: Vec<Conn>, mut rx: UnboundedReceiver<Vec<Instrument>>, mut rm: UnboundedReceiver<Vec<Arc<str>>>) {
     loop {
         tokio::select! {
-            // a queued removal goes first: remove + add of one symbol is a re-subscribe (A22)
+            // a queued removal goes first: remove + add of one symbol is a re-subscribe
             biased;
             Some(list) = rm.recv() => for s in list { remove(&ctx, &mut conns, &s) },
             Some(list) = rx.recv() => for i in list { add(&ctx, &mut conns, &i) },
@@ -600,7 +600,7 @@ async fn add_task(ctx: Arc<Ctx>, mut conns: Vec<Conn>, mut rx: UnboundedReceiver
     }
 }
 
-/// One symbol out (A22): unsubscribed on every socket that carries it (both tiers' streams: which one it has is
+/// One symbol out: unsubscribed on every socket that carries it (both tiers' streams: which one it has is
 /// the socket's business), out of their lists, the table and the REST polls; each socket re-announces its Up.
 fn remove(ctx: &Arc<Ctx>, conns: &mut [Conn], s: &Arc<str>) {
     {
@@ -783,7 +783,7 @@ fn scan_book_ticker(t: &str) -> Option<(&str, BboMsg<'_>)> {
     (rest == "}" && (seen & 60) == 60).then_some((sym, m))
 }
 
-/// `tops`: the last bbo per tail symbol of this socket (its 20-level snapshots carry the top; A31)
+/// `tops`: the last bbo per tail symbol of this socket (its 20-level snapshots carry the top)
 fn on_frame(ctx: &Ctx, deltas: &UnboundedSender<Delta>, tops: &mut HashMap<Arc<str>, crate::ex::Top>, f: Frame) {
     let Frame::Text(t) = f else { return };
     if let Some((sym, m)) = scan_book_ticker(t) {
@@ -873,7 +873,7 @@ fn on_frame(ctx: &Ctx, deltas: &UnboundedSender<Delta>, tops: &mut HashMap<Arc<s
     }
 }
 
-/// Per-symbol diff-book sequencing (design 3.5): pure state, so the resync rules are testable without a socket.
+/// Per-symbol diff-book sequencing: pure state, so the resync rules are testable without a socket.
 struct BookState {
     /// `u` of the last applied event, or the snapshot's lastUpdateId while `fresh`
     last: i64,
@@ -1061,7 +1061,7 @@ mod tests {
         assert_eq!(conns[0].symbols.lock().unwrap().len(), 3);
     }
 
-    /// A22: a removal unsubscribes, leaves the list and the table (so a later add subscribes it again), re-announces.
+    /// a removal unsubscribes, leaves the list and the table (so a later add subscribes it again), re-announces.
     #[test]
     fn remove_unsubscribes_and_re_adds() {
         let (tx, _rx) = tokio::sync::mpsc::channel(crate::TX_CAP);
@@ -1191,7 +1191,7 @@ mod tests {
         assert_eq!((d[0].first, d[0].fin, d[0].pu), (10, 12, None));
     }
 
-    /// A31: the full-market sockets subscribe no bookTicker; the per-base handlers (`spawn`) still read it
+    /// the full-market sockets subscribe no bookTicker; the per-base handlers (`spawn`) still read it
     #[test]
     fn book_ticker_for_tier_a_only() {
         let (c, mut rx) = ctx(Market::Perp, &["ETHUSDT"]);
@@ -1208,7 +1208,7 @@ mod tests {
         assert_eq!(m, ["Bbo { bid: 77346.9, bid_qty: 0.78, ask: 77347.0, ask_qty: 0.817 }", "Bbo { bid: 0.58, bid_qty: 8033.5, ask: 0.581, ask_qty: 1627.0 }"]);
     }
 
-    /// A31: a tail snapshot emits a Bbo only when its top moved (tier A's comes from its bookTicker, its diff book emits none)
+    /// a tail snapshot emits a Bbo only when its top moved (tier A's comes from its bookTicker, its diff book emits none)
     #[test]
     fn bbo_derived_from_books() {
         let (c, mut rx) = ctx(Market::Perp, &[]);

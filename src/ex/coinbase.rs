@@ -191,14 +191,14 @@ pub async fn history_until(sub: &Sub, tf: u32, bars: usize, until: Option<i64>) 
 }
 
 
-// ---- full market (design phase 3e): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// contracts -> base for the whole universe, read per frame; additions insert
 type Table = Arc<RwLock<HashMap<Arc<str>, f64>>>;
 /// one connection's products: what `dynamic` subscribes at every (re)connect, so additions append here AND are sent
 type List = Arc<Mutex<Vec<Arc<str>>>>;
 const KINDS: &[&str] = &["trade", "bbo", "book"];
-/// Products per socket: spot 516 -> 3 sockets, perp 29 -> 1 (the 4 of design 3.1). At most 4 subscribe messages per
+/// Products per socket: spot 516 -> 3 sockets, perp 29 -> 1. At most 4 subscribe messages per
 /// socket, 1 s apart, keep the IP under its 8 unauthenticated messages per second.
 const PER_CONN: usize = 175;
 

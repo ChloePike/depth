@@ -138,7 +138,7 @@ pub async fn history(sub: &Sub, minutes: usize) -> anyhow::Result<History> { his
 
 pub async fn history_until(_sub: &Sub, _tf: u32, _bars: usize, _until: Option<i64>) -> anyhow::Result<History> { Ok(History::default()) }
 
-// ---- full market (design phase 3f): `instruments` + `spawn_all` ----
+// ---- full market: `instruments` + `spawn_all` ----
 
 /// the universe's Arcs, read per frame; additions insert
 type Table = Arc<RwLock<HashSet<Arc<str>>>>;

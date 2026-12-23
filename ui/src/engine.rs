@@ -765,9 +765,9 @@ pub struct Engine {
     tfs: Vec<u32>,
     /// live connector tasks per venue, so one venue can be switched off or on alone
     venue_tasks: HashMap<Exchange, Vec<tokio::task::JoinHandle<()>>>,
-    /// relay mode's connection (state Off in direct mode); A26: kept across base switches
+    /// relay mode's connection (state Off in direct mode); kept across base switches
     pub relay: Arc<Mutex<depth::relay::Status>>,
-    /// A26: relay mode's sessions on their own runtime, so a base switch re-points them (the watch) instead of
+    /// relay mode's sessions on their own runtime, so a base switch re-points them (the watch) instead of
     /// reconnecting; keyed by the (server, venues) they were started for
     relay_rt: Option<tokio::runtime::Runtime>,
     relay_target: Option<((depth::relay::Config, Vec<Exchange>), tokio::sync::watch::Sender<depth::relay::Target>)>,
@@ -817,7 +817,7 @@ pub struct Engine {
     older_done: Arc<Mutex<std::collections::HashSet<(Exchange, Market, u32, i64)>>>,
     /// the Keychain's keys; `Account::keys` holds the active set (`active`)
     pub real_keys: HashMap<Exchange, Keys>,
-    /// A41: the Keychain's withdrawal keys (`trade::Role::Withdraw`), read off the UI thread at start (one `security`
+    /// the Keychain's withdrawal keys (`trade::Role::Withdraw`), read off the UI thread at start (one `security`
     /// call per item)
     pub wd_keys: Arc<Mutex<HashMap<Exchange, Keys>>>,
     /// the Hunter scanner: its output for the page, its samples, its own runtime while on (Settings >
@@ -977,7 +977,7 @@ impl Engine {
                     for m in &buf {
                         // margin streams duplicate spot books; only their borrow rates are new
                         if m.market == Market::Margin && !matches!(m.ev, Event::BorrowRate { .. }) { continue; }
-                        // relay mode (A16): a signal the server's fitted rules fired for this base, into the same feed; every
+                        // relay mode: a signal the server's fitted rules fired for this base, into the same feed; every
                         // relay session (one per venue) repeats it, and a 1 ms cooldown drops the copies (same kind and ts)
                         if let Event::Signal { kind, severity, dir, title, detail } = &m.ev {
                             feed.lock().unwrap().offer(depth::quant::Signal { ts: m.ts, kind: depth::quant::intern(kind), severity: *severity, dir: *dir, title: title.clone(), detail: detail.clone() }, 1);
@@ -1047,7 +1047,7 @@ impl Engine {
             }
         }
 
-        // a server's history (the user's own or the public endpoint; A15 / A16): its base-days behind the Iv / Skew panes
+        // a server's history (the user's own or the public endpoint): its base-days behind the Iv / Skew panes
         // and the signal feed
         if depth::server_hist::on() {
             let (agg, feed, base, ctx) = (self.agg.clone(), self.signals.clone(), self.base.clone(), ctx.clone());
@@ -1070,7 +1070,7 @@ impl Engine {
                         }
                     });
                 }
-                // today's recorded series so far (A32 / A33), whenever they arrive: never in a chart's way. Fetched again
+                // today's recorded series so far, whenever they arrive: never in a chart's way. Fetched again
                 // every 5 minutes for half an hour: the server rebuilds today's files every few minutes, so the minutes
                 // between its last build and this start (no file yet, no live sample either: a hole in the heatmap and
                 // footprint, 2026-11-11) arrive with a later copy; `add_recorded` adds each minute once.
@@ -1203,7 +1203,7 @@ impl Engine {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                // P3 too: a once-a-minute snapshot, never ahead of a chart; A29: the core server's rows for its venues
+                // P3 too: a once-a-minute snapshot, never ahead of a chart; the core server's rows for its venues
                 let server = relay.lock().unwrap().tickers.clone();
                 let (t, f) = depth::ws::with_prio(depth::ws::Prio::P3, all_tickers(&server, &off)).await;
                 if !t.is_empty() {
@@ -1470,7 +1470,7 @@ impl Engine {
     }
 
     /// Relay mode: one session per venue streams spot + perp of the enabled venues the server has; the ones it lacks,
-    /// and every one after a failure, run direct on this engine (the status bar says which). A26: the sessions live on
+    /// and every one after a failure, run direct on this engine (the status bar says which). The sessions live on
     /// their own runtime and outlive `start`: a base switch under the same server and venues sends them the new
     /// `Target` (base, this engine's Tx and runtime) and they resubscribe on their sockets; a settings change or a
     /// venue toggle starts them afresh. Margin / Option / L3 stay direct (`spawn_market`, `ensure_l3`).
@@ -1507,11 +1507,11 @@ impl Engine {
         self.relay_target = Some((key, w));
     }
 
-    /// A26: the relay sessions end (their runtime goes with them) and the status reads Off.
+    /// the relay sessions end (their runtime goes with them) and the status reads Off.
     fn drop_relay(&mut self) {
         self.relay_target = None;
         if let Some(rt) = self.relay_rt.take() { rt.shutdown_background(); }
-        // reset in place: the picker's and the scanner's tasks hold this Arc across relay restarts (A29)
+        // reset in place: the picker's and the scanner's tasks hold this Arc across relay restarts
         *self.relay.lock().unwrap() = Default::default();
     }
 
@@ -2607,7 +2607,7 @@ async fn venue_bars(ex: Exchange, sub: &Sub, tf: u32, n: usize) -> anyhow::Resul
 }
 
 /// The relay mode's venue tail: bars only (funding and OI come from the server's files). Hyperliquid's
-/// fundingHistory costs as much as its candles (weight 20 of the 25% a tunneled client may use, A28): with it, two
+/// fundingHistory costs as much as its candles (weight 20 of the 25% a tunneled client may use): with it, two
 /// base switches in a minute queued the next one's history for 20 s and more.
 async fn venue_tail(ex: Exchange, sub: &Sub, tf: u32, n: usize) -> anyhow::Result<History> {
     if ex != Exchange::Hyperliquid { return venue_bars(ex, sub, tf, n).await }
@@ -2652,7 +2652,7 @@ type Late = Option<(Arc<Mutex<Agg>>, eframe::egui::Context)>;
 
 async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stats>>, late: Late, cell: bool) -> History {
     let own = depth::relay::config().is_some();
-    // A13: the past days from a server's files, today (not built yet) from the venue. A cell of another symbol shows one
+    // the past days from a server's files, today (not built yet) from the venue. A cell of another symbol shows one
     // venue in direct mode: not worth the public endpoint's week of every venue (up to 110 MB)
     if depth::server_hist::ready() && (own || !cell) {
         let key = (ex, sub.market, tf);
@@ -2671,7 +2671,7 @@ async fn cached_history(ex: Exchange, sub: &Sub, tf: u32, stats: &Arc<Mutex<Stat
                 return with_recorded_oi(h, ex, sub, tf);
             }
         }
-        // the past days (server files), today so far (the server's today files, A32) and the venue's last TAIL_MIN
+        // the past days (server files), today so far (the server's today files) and the venue's last TAIL_MIN
         // minutes at once; the venue's whole day only when the server has no today for this symbol or it falls short
         depth::sys::append_log("history.log", &format!("{} {ex:?} {:?} {} {tf}m: start\n", now_ms(), sub.market, sub.base));
         const TAIL_MIN: i64 = 25;
@@ -3555,7 +3555,7 @@ mod tests {
     }
 }
 
-/// A29: a REST read skipped because the core server's snapshot covers that venue-market (never logged as an error).
+/// A REST read skipped because the core server's snapshot covers that venue-market (never logged as an error).
 #[derive(Debug)]
 struct FromServer;
 impl std::fmt::Display for FromServer { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("from the core server") } }
@@ -3565,7 +3565,7 @@ async fn unless<T>(skip: bool, f: impl std::future::Future<Output = anyhow::Resu
 
 fn log_fetch(e: &anyhow::Error, what: &str) { if !e.is::<FromServer>() { eprintln!("[tickers {what}] {e:#}") } }
 
-/// A29: the server's snapshot of (ex, market) is usable when fresh and carrying 24 h volumes (OKX's rows hold mark /
+/// The server's snapshot of (ex, market) is usable when fresh and carrying 24 h volumes (OKX's rows hold mark /
 /// OI only until the collector streams a ticker channel for it: REST then).
 fn server_covers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, ex: Exchange, m: Market, now: i64) -> bool {
     server.get(&(ex, m)).is_some_and(|(at, rows)| now - *at <= 120_000 && rows.iter().any(|r| r.row.quote_vol > 0.0))
@@ -3573,7 +3573,7 @@ fn server_covers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>,
 
 /// Every USDT/USDC-quoted base on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
 /// Hyperliquid, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
-/// quote volume and open interest summed. A venue that fails is skipped. A29: in relay mode the core server's
+/// quote volume and open interest summed. A venue that fails is skipped. In relay mode the core server's
 /// `Tickers` rows (`server`, from `relay::Status`) stand in for the REST reads of the venue-markets they cover: the
 /// server wins, those venues are not polled (what remains is tunneled REST at P3).
 async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
@@ -3714,7 +3714,7 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
         },
         Err(e) => log_fetch(&e, "mexc"),
     }
-    // A29: the server's rows for the venue-markets it covers: the venues' own 24 h numbers, funding hourly already
+    // the server's rows for the venue-markets it covers: the venues' own 24 h numbers, funding hourly already
     for ((ex, m), (_, rows)) in server.iter().filter(|((ex, m), _)| have(*ex, *m)) {
         let perp = *m == Market::Perp;
         for t in rows {
@@ -4074,7 +4074,7 @@ async fn hunt_binance(scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>, boot: Arc<
     }
 }
 
-/// A29: the venue-market a scanner payload describes (its meta / contract-list payloads: None).
+/// The venue-market a scanner payload describes (its meta / contract-list payloads: None).
 fn src_market(src: Src) -> Option<(Exchange, Market)> {
     Some(match src {
         Src::BybitPerp => (Exchange::Bybit, Market::Perp), Src::BybitSpot => (Exchange::Bybit, Market::Spot),
@@ -4085,7 +4085,7 @@ fn src_market(src: Src) -> Option<(Exchange, Market)> {
     })
 }
 
-/// A29: the scanner's ticks from the core server's snapshot of (ex, market); None when it has no fresh one with
+/// The scanner's ticks from the core server's snapshot of (ex, market); None when it has no fresh one with
 /// volumes (the venue's REST poll then runs as before, through the tunnel in relay mode).
 fn server_ticks(relay: &Mutex<depth::relay::Status>, ex: Exchange, m: Market) -> Option<Vec<depth::hunter::Tick>> {
     let st = relay.lock().unwrap();
@@ -4099,7 +4099,7 @@ fn server_ticks(relay: &Mutex<depth::relay::Status>, ex: Exchange, m: Market) ->
     }).collect())
 }
 
-/// One venue's polls (`HUNT_JOBS`): each 15 s slot sends the most overdue payload's request, if any is due. A29: a
+/// One venue's polls (`HUNT_JOBS`): each 15 s slot sends the most overdue payload's request, if any is due. A
 /// payload the core server's snapshot covers is read from it instead (no request); the meta payloads stay REST.
 async fn hunt_venue(ex: Exchange, jobs: &'static [(Src, u32)], delay: Duration, scan: Arc<Mutex<Scan>>, hunt: Arc<Mutex<Hunt>>, relay: Arc<Mutex<depth::relay::Status>>) {
     tokio::time::sleep(delay).await;
