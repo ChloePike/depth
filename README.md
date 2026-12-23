@@ -87,7 +87,7 @@ once per UTC day, from about 20 MB for a small coin to 110 MB for BTC, and today
 Settings → General → *Chart history from the Depth server*.
 
 Relay mode (Settings → Core Server) is for people who run a core server of their own: it needs that server's address and a
-credential from its operator, and is off until both are set.
+credential from its operator, and is off until both are set. [docs/SERVER.md](docs/SERVER.md) describes how to build one.
 
 ## Download
 

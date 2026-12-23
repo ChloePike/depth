@@ -11,7 +11,7 @@ repository = "https://github.com/ChloePike/depth"
 
 [dependencies]
 anyhow = "1.0.104"
-# relay mode credentials (A14: Ed25519); in the tree through rustls already
+# relay mode credentials (Ed25519); in the tree through rustls already
 aws-lc-rs = "1"
 base64 = "0.23.1"
 bytes = "1"
@@ -33,6 +33,11 @@ sha2 = "0.11.0"
 sha3 = "0.12.0"
 tokio = { version = "1.53.2", features = ["full"] }
 yawc = { version = "0.4.2", default-features = false, features = ["rustls-aws-lc-rs", "zlib"] }
+
+# the server of docs/SERVER.md; its test runs with the others
+[[example]]
+name = "server"
+test = true
 
 # Dev builds must keep up with ~10k msg/s: optimize dependencies fully, our code lightly.
 [target.'cfg(windows)'.dependencies]

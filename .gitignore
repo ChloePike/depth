@@ -6,3 +6,5 @@
 /CLAUDE.md
 /dist/
 .playwright-mcp/
+# keys and state of examples/server.rs
+/server-data/
