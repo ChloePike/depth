@@ -30,6 +30,9 @@ pub struct Venue {
     pub bbo: Option<[f64; 4]>,
     pub last: Option<f64>,
     pub mark: Option<f64>,
+    /// receive time of `mark` (ms): a venue whose mark stopped (a dropped socket, a source switch) must not hold an
+    /// aggregate at its old value
+    pub mark_at: i64,
     pub index: Option<f64>,
     /// predicted hourly rate for the next settlement (live)
     pub funding_h: Option<f64>,
@@ -80,14 +83,15 @@ pub struct Bar {
     pub buy: f64, pub sell: f64,
     pub cvd: f64,
     pub oi: Option<f64>,
-    /// predicted hourly funding (live only: venues publish no prediction history)
+    /// predicted hourly funding (live; venues publish no prediction history, the core server's recording does)
     pub funding_h: Option<f64>,
     /// settled hourly funding, a step line from history onward
     pub funding_settled: Option<f64>,
     pub basis_bps: Option<f64>,
     pub liq_long: f64, pub liq_short: f64,
     pub ls: Option<f64>,
-    /// order flow inferred from book updates (live only, base units, see `book_flow`)
+    /// order flow inferred from book updates (base units, see `book_flow`): live, and in relay mode the core
+    /// server's recording of past minutes (`History.flow`, `Event::Flow`)
     pub flow: Flow,
 }
 
@@ -96,11 +100,16 @@ pub struct Bar {
 /// L2 only shows each price level's total, so adds / removals are net per level and update: an
 /// order placed and pulled between two snapshots is invisible. Removals include fills; see
 /// `Bar::book_net` for cancels.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Flow { pub add_bid: f64, pub add_ask: f64, pub rm_bid: f64, pub rm_ask: f64, pub ofi: f64 }
 
 impl std::ops::AddAssign for Flow {
     fn add_assign(&mut self, o: Flow) { self.add_bid += o.add_bid; self.add_ask += o.add_ask; self.rm_bid += o.rm_bid; self.rm_ask += o.rm_ask; self.ofi += o.ofi; }
+}
+
+impl std::ops::Sub for Flow {
+    type Output = Flow;
+    fn sub(self, o: Flow) -> Flow { Flow { add_bid: self.add_bid - o.add_bid, add_ask: self.add_ask - o.add_ask, rm_bid: self.rm_bid - o.rm_bid, rm_ask: self.rm_ask - o.rm_ask, ofi: self.ofi - o.ofi } }
 }
 
 impl Bar {
@@ -118,29 +127,167 @@ impl Bar {
 /// that say nothing about intent near the price.
 const FLOW_BAND: f64 = 0.0025;
 
-/// Levels of one side within [lo, hi], as (price bits, qty).
-fn band(levels: impl Iterator<Item = (f64, f64)>, lo: f64, hi: f64) -> HashMap<u64, f64> {
-    levels.skip_while(|(p, _)| *p < lo || *p > hi).take_while(|(p, _)| *p >= lo && *p <= hi).map(|(p, q)| (p.to_bits(), q)).collect()
+/// Levels of one side within [lo, hi], in the side's order (bids down, asks up).
+fn band(levels: impl Iterator<Item = (f64, f64)>, lo: f64, hi: f64) -> Vec<(f64, f64)> {
+    levels.skip_while(|(p, _)| *p < lo || *p > hi).take_while(|(p, _)| *p >= lo && *p <= hi).collect()
+}
+
+/// One book's levels, each side best first (bids down, asks up): the previous state `apply_flow` keeps, or a whole
+/// book for `book_flow`.
+struct Levels { bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)> }
+
+impl Levels {
+    fn all(b: &Book) -> Levels { Levels { bids: b.bids().collect(), asks: b.asks().collect() } }
+    /// The part of `b` within `band` of its mid: what the flow needs from the previous state, in two Vecs instead of
+    /// a cloned BTreeMap per update (perf: that clone was the shard's largest allocator user).
+    fn near(b: &Book, band: f64) -> Levels {
+        let (Some((bb, _)), Some((ba, _))) = (b.best_bid(), b.best_ask()) else { return Levels { bids: vec![], asks: vec![] } };
+        let mid = (bb + ba) / 2.0;
+        Levels { bids: b.bids().take_while(|l| l.0 >= mid * (1.0 - band)).collect(), asks: b.asks().take_while(|l| l.0 <= mid * (1.0 + band)).collect() }
+    }
+}
+
+/// The run of a side (best first) within [lo, hi]
+fn band_of(v: &[(f64, f64)], lo: f64, hi: f64) -> &[(f64, f64)] {
+    let inside = |p: f64| p >= lo && p <= hi;
+    let s = v.iter().position(|l| inside(l.0)).unwrap_or(v.len());
+    &v[s..s + v[s..].iter().take_while(|l| inside(l.0)).count()]
 }
 
 /// Flow between two states of one venue's book. Only prices inside both books' ranges count: a
 /// top-N snapshot says nothing about levels beyond its deepest one. None when the books share too few prices (a resubscribe, a regroup
 /// like Hyperliquid's sig-figs switch), which is a reset, not flow.
-/// The part of `b` within `band` of its mid, as its own book (what `book_flow` needs from the
-/// previous state, without cloning a full-depth book on every update).
-fn near(b: &Book, band: f64) -> Book {
-    let mut out = Book::default();
-    if let (Some((bb, _)), Some((ba, _))) = (b.best_bid(), b.best_ask()) {
-        let mid = (bb + ba) / 2.0;
-        let bids: Vec<_> = b.bids().take_while(|l| l.0 >= mid * (1.0 - band)).collect();
-        let asks: Vec<_> = b.asks().take_while(|l| l.0 <= mid * (1.0 + band)).collect();
-        out.apply(true, &bids, &asks);
-    }
-    out
+pub fn book_flow(old: &Book, new: &Book) -> Option<Flow> { flow(&Levels::all(old), new) }
+
+/// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard (A15)
+/// both feed `book_flow` through here, so the stored series is the client's.
+pub fn apply_flow(book: &mut Book, snapshot: bool, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
+    if !snapshot { return delta_flow(book, bids, asks) }
+    if best_first(bids, true) && best_first(asks, false) { return snapshot_flow(book, bids, asks) }
+    // 2x the band so the trimmed copy still reaches past the band edge
+    let before = Levels::near(book, FLOW_BAND * 2.0);
+    book.apply(true, bids, asks);
+    flow(&before, book)
 }
 
-pub fn book_flow(old: &Book, new: &Book) -> Option<Flow> {
-    let ((ob, obq), (oa, oaq)) = (old.best_bid()?, old.best_ask()?);
+/// Each level strictly behind the previous one in the side's order and none deleting: the slice is the side exactly
+/// as `Book` will hold it (what venues send in a snapshot).
+fn best_first(lv: &[(f64, f64)], bid: bool) -> bool {
+    lv.iter().all(|l| l.1 > 0.0) && lv.windows(2).all(|w| if bid { w[0].0.total_cmp(&w[1].0).is_gt() } else { w[0].0.total_cmp(&w[1].0).is_lt() })
+}
+
+/// The previous state `flow` reads, from the tree: the touch and each side's deepest level within 2x the band (the last
+/// level `Levels::near` keeps); None when that copy has an empty side (no flow).
+fn near_edges(book: &Book) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let wide = FLOW_BAND * 2.0;
+    let ((ob, obq), (oa, oaq)) = (book.best_bid()?, book.best_ask()?);
+    let mid = (ob + oa) / 2.0;
+    // the copy's first level is the best; it is empty when the best lies outside 2x the band
+    let od = book.bids.within(mid * (1.0 - wide)).first().map(|l| l.0);
+    let oad = book.asks.within(mid * (1.0 + wide)).first().map(|l| l.0);
+    match (od, oad) { (Some(od), Some(oad)) if ob >= mid * (1.0 - wide) && oa <= mid * (1.0 + wide) => Some((ob, obq, oa, oaq, od, oad)), _ => None }
+}
+
+/// `apply_flow` for a best-first snapshot, bit for bit what the band copy gives: the old band is read from the tree
+/// before the snapshot replaces it (the copy holds every level of the tree from the touch to `near_edges`' deepest, and
+/// the band never reaches past that), the new one is the snapshot slice itself (`best_first`: the side as the tree
+/// will hold it). Perf: no band copies and no collects (Hyperliquid's 20-level l2Book about 700/s, tail snapshots).
+fn snapshot_flow(book: &mut Book, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
+    let f = near_edges(book).and_then(|(ob, obq, oa, oaq, od, oad)| {
+        let (&(nb, nbq), &(na, naq)) = (bids.first()?, asks.first()?);
+        if !(ob < oa && nb < na) { return None; }
+        let mid = (ob + oa) / 2.0;
+        let mut f = Flow {
+            ofi: if nb >= ob { nbq } else { 0.0 } - if nb <= ob { obq } else { 0.0 } - if na <= oa { naq } else { 0.0 } + if na >= oa { oaq } else { 0.0 },
+            ..Default::default()
+        };
+        let (mut seen, mut shared) = (0usize, 0usize);
+        for bid in [true, false] {
+            let new = if bid { bids } else { asks };
+            let nd = new.last()?.0;
+            let (lo, hi) = if bid { ((mid * (1.0 - FLOW_BAND)).max(od).max(nd), f64::INFINITY) } else { (0.0, (mid * (1.0 + FLOW_BAND)).min(oad).min(nd)) };
+            let n = band_of(new, lo, hi);
+            seen += n.len();
+            let (add, rm, sh) = if bid { merge(book.bids.within(lo).iter().rev().copied(), n, true) }
+                else { merge(book.asks.within(hi).iter().rev().copied(), n, false) };
+            shared += sh;
+            if bid { f.add_bid = add; f.rm_bid = rm } else { f.add_ask = add; f.rm_ask = rm }
+        }
+        (seen > 0 && shared * 2 >= seen).then_some(f)
+    });
+    book.apply(true, bids, asks);
+    f
+}
+
+/// One side's old and new band levels merged, both best first (bids down, asks up), equal prices paired (no hashing
+/// per update): (added, removed, shared prices).
+fn merge(o: impl Iterator<Item = (f64, f64)>, n: &[(f64, f64)], bid: bool) -> (f64, f64, usize) {
+    let (mut o, mut j) = (o.peekable(), 0);
+    let ahead = |a: f64, b: f64| if bid { a > b } else { a < b };
+    let (mut add, mut rm, mut shared) = (0.0, 0.0, 0);
+    loop {
+        let d = match (o.peek().copied(), n.get(j)) {
+            (Some(x), Some(y)) if x.0 == y.0 => { shared += 1; o.next(); j += 1; y.1 - x.1 }
+            (Some(x), Some(y)) if ahead(x.0, y.0) => { o.next(); -x.1 }
+            (Some(x), None) => { o.next(); -x.1 }
+            (_, Some(y)) => { j += 1; y.1 }
+            (None, None) => break,
+        };
+        if d > 0.0 { add += d } else { rm -= d }
+    }
+    (add, rm, shared)
+}
+
+/// `apply_flow` for a delta, bit for bit what the band copy gives, from the named levels only: a level the update does
+/// not name has the same qty in both books, so its term in `flow`'s merge is an exact 0.0 and adding it changes no
+/// sum; the touch, each side's deepest level within 2x the band (what `Levels::near` kept) and the band counts come
+/// from the tree. Perf: the two band copies and two band collects per update were the server shard's top self time
+/// on tier-A diff books, which name 10-50 levels of thousands.
+fn delta_flow(book: &mut Book, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
+    let old = near_edges(book);
+    if old.is_none() { book.apply(false, bids, asks); return None }
+    // (px, qty before, qty after) per named level in update order; `Book::apply`'s rule: qty > 0 sets, else deletes
+    let mut named: Vec<(f64, f64, f64)> = Vec::with_capacity(bids.len() + asks.len());
+    for &(p, q) in bids { named.push((p, book.bids.set(p, q), q.max(0.0))) }
+    for &(p, q) in asks { named.push((p, book.asks.set(p, q), q.max(0.0))) }
+    let (ob, obq, oa, oaq, od, oad) = old?;
+    let ((nb, nbq), (na, naq)) = (book.best_bid()?, book.best_ask()?);
+    if !(ob < oa && nb < na) { return None; }
+    let mid = (ob + oa) / 2.0;
+    let mut f = Flow {
+        ofi: if nb >= ob { nbq } else { 0.0 } - if nb <= ob { obq } else { 0.0 } - if na <= oa { naq } else { 0.0 } + if na >= oa { oaq } else { 0.0 },
+        ..Default::default()
+    };
+    let (mut seen, mut shared) = (0usize, 0usize);
+    let (nbids, nasks) = named.split_at_mut(bids.len());
+    for (bid, side) in [(true, nbids), (false, nasks)] {
+        let Some(nd) = (if bid { book.bids.deepest() } else { book.asks.deepest() }) else { continue };
+        let (lo, hi) = if bid { ((mid * (1.0 - FLOW_BAND)).max(od).max(nd), f64::INFINITY) } else { (0.0, (mid * (1.0 + FLOW_BAND)).min(oad).min(nd)) };
+        // the new side's levels in the band, as `band` collects them (a binary search on the sorted side)
+        let n = if bid { book.bids.within(lo).len() } else { book.asks.within(hi).len() };
+        seen += n;
+        // the merge runs best first; a price named twice is one level: qty before the first, qty after the last
+        if bid { side.sort_by(|a, b| b.0.total_cmp(&a.0)) } else { side.sort_by(|a, b| a.0.total_cmp(&b.0)) }
+        let (mut add, mut rm, mut fresh, mut i) = (0.0, 0.0, 0usize, 0);
+        while i < side.len() {
+            let (p, was) = (side[i].0, side[i].1);
+            let mut j = i;
+            while j + 1 < side.len() && side[j + 1].0.total_cmp(&p).is_eq() { j += 1 }
+            let now = side[j].2;
+            i = j + 1;
+            if !(p >= lo && p <= hi) { continue }
+            if was == 0.0 && now != 0.0 { fresh += 1 }
+            let d = now - was;
+            if d > 0.0 { add += d } else { rm -= d }
+        }
+        shared += n.saturating_sub(fresh);
+        if bid { f.add_bid = add; f.rm_bid = rm } else { f.add_ask = add; f.rm_ask = rm }
+    }
+    (seen > 0 && shared * 2 >= seen).then_some(f)
+}
+
+fn flow(old: &Levels, new: &Book) -> Option<Flow> {
+    let ((ob, obq), (oa, oaq)) = (*old.bids.first()?, *old.asks.first()?);
     let ((nb, nbq), (na, naq)) = (new.best_bid()?, new.best_ask()?);
     if !(ob < oa && nb < na) { return None; }
     let mid = (ob + oa) / 2.0;
@@ -148,21 +295,19 @@ pub fn book_flow(old: &Book, new: &Book) -> Option<Flow> {
         ofi: if nb >= ob { nbq } else { 0.0 } - if nb <= ob { obq } else { 0.0 } - if na <= oa { naq } else { 0.0 } + if na >= oa { oaq } else { 0.0 },
         ..Default::default()
     };
-    let deepest = |b: &Book, bid: bool| if bid { b.bids().last().map(|l| l.0) } else { b.asks().last().map(|l| l.0) };
+    let deepest = |b: &Book, bid: bool| if bid { b.bids.deepest() } else { b.asks.deepest() };
     let (mut seen, mut shared) = (0usize, 0usize);
     for bid in [true, false] {
-        let (Some(od), Some(nd)) = (deepest(old, bid), deepest(new, bid)) else { continue };
+        let side = if bid { &old.bids } else { &old.asks };
+        let (Some(od), Some(nd)) = (side.last().map(|l| l.0), deepest(new, bid)) else { continue };
         // open toward the touch: a new best bid above the old mid must count as an add, or its later
         // removal shows up alone and every up-move reads as pulled bids
         let (lo, hi) = if bid { ((mid * (1.0 - FLOW_BAND)).max(od).max(nd), f64::INFINITY) } else { (0.0, (mid * (1.0 + FLOW_BAND)).min(od).min(nd)) };
-        let (o, n) = if bid { (band(old.bids(), lo, hi), band(new.bids(), lo, hi)) } else { (band(old.asks(), lo, hi), band(new.asks(), lo, hi)) };
+        let o = band_of(side, lo, hi);
+        let n = if bid { band(new.bids(), lo, hi) } else { band(new.asks(), lo, hi) };
         seen += n.len();
-        shared += n.keys().filter(|k| o.contains_key(k)).count();
-        let (mut add, mut rm) = (0.0, 0.0);
-        for k in o.keys().chain(n.keys().filter(|k| !o.contains_key(k))) {
-            let d = n.get(k).copied().unwrap_or(0.0) - o.get(k).copied().unwrap_or(0.0);
-            if d > 0.0 { add += d } else { rm -= d }
-        }
+        let (add, rm, sh) = merge(o.iter().copied(), &n, bid);
+        shared += sh;
         if bid { f.add_bid = add; f.rm_bid = rm } else { f.add_ask = add; f.rm_ask = rm }
     }
     (seen > 0 && shared * 2 >= seen).then_some(f)
@@ -243,6 +388,12 @@ pub fn history_bars_tf(h: &History, bar_ms: i64) -> Vec<Bar> {
     backfill_oi(bars.iter().find_map(|b| b.oi), bars.iter_mut());
     ffill(&mut bars, &h.funding, bar_ms, |b, v| b.funding_settled = Some(v));
     ffill(&mut bars, &h.long_short, bar_ms, |b, v| b.ls = Some(v));
+    // the core server's recording (relay mode): book flow and liquidations summed into the bar they fall in, the
+    // venue's predicted funding carried like the settled one
+    let at = |bars: &[Bar], t: i64| bars.binary_search_by_key(&(t.div_euclid(bar_ms) * bar_ms), |b| b.t).ok();
+    for &(t, f) in &h.flow { if let Some(i) = at(&bars, t) { bars[i].flow += f; } }
+    for &(t, _, q, buy) in &h.liq { if let Some(i) = at(&bars, t) { if buy { bars[i].liq_short += q } else { bars[i].liq_long += q } } }
+    ffill(&mut bars, &h.funding_pred, bar_ms, |b, v| b.funding_h = Some(v));
     bars
 }
 
@@ -257,7 +408,8 @@ fn add_flow(b: &mut Bar, qty: f64, side: Side) {
     match side { Side::Buy => { b.buy += qty; b.cvd += qty } Side::Sell => { b.sell += qty; b.cvd -= qty } }
 }
 
-fn add_trade(b: &mut Bar, px: f64, qty: f64, side: Side) {
+/// One trade into a bar: OHLC, volume, aggressor split, CVD. The live path and the server's recompute share it.
+pub fn bar_update(b: &mut Bar, px: f64, qty: f64, side: Side) {
     if b.vol == 0.0 { b.o = px; b.h = px; b.l = px; }
     b.vol += qty;
     b.h = b.h.max(px);
@@ -270,12 +422,62 @@ fn add_trade(b: &mut Bar, px: f64, qty: f64, side: Side) {
 #[derive(Clone, Debug)]
 pub struct Level { pub px: f64, pub qty: f64, pub by: Vec<(Exchange, f64)> }
 
-/// One-second snapshots of the aggregated book, binned by price, for the chart background.
+/// One-second snapshots of the aggregated book, binned by price, for the chart background; in relay mode also
+/// the core server's recorded minutes (A15), one column per minute.
 #[derive(Default)]
 pub struct Heatmap {
     pub bin: f64,
     /// (ts, [(price bin index, base qty)]); price = index * bin
     pub cols: VecDeque<(i64, Vec<(i64, f32)>)>,
+    /// minute open -> (lowest bin index, mean resting qty per bin from it), the venues' recorded minutes summed in USDT
+    /// on this heatmap's bin; a minute here has no 1 s samples in `cols` (the recorded minute wins, see `minute`)
+    pub mins: std::collections::BTreeMap<i64, (i64, Vec<f32>)>,
+    /// `ver`: bumped when `mins` changes: a reader folding columns incrementally (`chart::HeatCache`) starts over
+    pub ver: u64,
+}
+
+impl Heatmap {
+    /// A15 (relay mode): one venue's recorded heatmap minute `t`, `qty[i]` resting at (lo + i) * bin in the venue's
+    /// quote (`k` = its USDT factor), summed into the market's minute on this heatmap's bin (taken from the first
+    /// recorded minute when no live sample has fixed one). Merge rule: the server's minute replaces the app's own 1 s
+    /// samples of that minute, so only the forming minute (and every minute in direct mode) is the app's own.
+    pub fn minute(&mut self, t: i64, bin: f64, lo: i64, qty: &[f32], k: f64) {
+        if !(bin > 0.0 && k > 0.0) || qty.is_empty() { return }
+        if self.bin <= 0.0 { self.bin = nice(bin * k); }
+        let t = t.div_euclid(BAR_MS) * BAR_MS;
+        let col = self.mins.entry(t).or_insert_with(|| (i64::MAX, vec![]));
+        for (i, &q) in qty.iter().enumerate().filter(|(_, q)| **q > 0.0) {
+            let idx = ((lo + i as i64) as f64 * bin * k / self.bin).round() as i64;
+            if col.0 == i64::MAX { col.0 = idx; }
+            // a column spanning absurdly many bins (a bin mismatch) would allocate gigabytes
+            if (idx - col.0).abs() > 20_000 { continue }
+            if idx < col.0 { col.1.splice(0..0, std::iter::repeat_n(0.0, (col.0 - idx) as usize)); col.0 = idx; }
+            let i = (idx - col.0) as usize;
+            if i >= col.1.len() { col.1.resize(i + 1, 0.0); }
+            col.1[i] += q;
+        }
+        // the 1 s samples of that minute go: the live columns never reach back past the app's start, so a
+        // recorded minute from before it (history, replay) scans nothing
+        if self.cols.front().is_some_and(|c| c.0 < t + BAR_MS) && self.cols.back().is_some_and(|c| c.0 >= t) {
+            self.cols.retain(|c| c.0.div_euclid(BAR_MS) * BAR_MS != t);
+        }
+        while self.mins.len() > BAR_CAP { self.mins.pop_first(); }
+        self.ver += 1;
+    }
+
+    /// Every column after `since`, oldest first: the recorded minutes (one column at each minute's open) merged
+    /// with the 1 s samples of the minutes no recording replaced.
+    pub fn columns_since(&self, since: i64) -> impl Iterator<Item = (i64, Vec<(i64, f32)>)> + '_ {
+        let mut a = self.mins.range(since.saturating_add(1)..)
+            .map(|(t, (lo, v))| (*t, v.iter().enumerate().filter(|(_, q)| **q > 0.0).map(|(i, q)| (lo + i as i64, *q)).collect::<Vec<_>>())).peekable();
+        let mut b = self.cols.iter().skip_while(move |c| c.0 <= since).peekable();
+        std::iter::from_fn(move || match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x.0 <= y.0 => a.next(),
+            (Some(_), None) => a.next(),
+            (_, Some(_)) => b.next().map(|(t, c)| (*t, c.clone())),
+            (None, None) => None,
+        })
+    }
 }
 
 /// Wall thresholds against the median level: enter above IN x, a wall already shown stays until
@@ -509,7 +711,8 @@ fn combine(venues: Vec<(f64, Vec<&Bar>)>) -> Vec<Bar> {
 
 
 /// Traded volume per 1-minute bar and price bin, taker buys and sells apart (footprint charts).
-/// Live only: venues publish no per-trade history. `bin` is fixed at the first trade (about 1 bp of price).
+/// Live, plus in relay mode the server's footprint files (A33): venues publish no per-trade history. `bin` is fixed at
+/// the first trade (about 1 bp of price); a server row's price lands in this bin.
 #[derive(Default)]
 pub struct Footprint {
     pub bin: f64,
@@ -525,15 +728,16 @@ impl Footprint {
         if !(px > 0.0 && qty > 0.0) { return; }
         if self.bin <= 0.0 { self.bin = nice(px * 1e-4); }
         let t = ts.div_euclid(BAR_MS) * BAR_MS;
-        let bar = match self.bars.back().map(|b| b.0) {
-            Some(last) if t < last => match self.bars.iter_mut().rev().find(|b| b.0 == t) { Some(b) => b, None => return },
-            Some(last) if t == last => self.bars.back_mut().unwrap(),
-            _ => {
-                self.bars.push_back((t, Default::default()));
-                if self.bars.len() > FP_CAP { self.bars.pop_front(); }
-                self.bars.back_mut().unwrap()
+        // an older minute (the server's history, A33, after live trades of another venue) goes in its place
+        let i = match self.bars.binary_search_by_key(&t, |b| b.0) {
+            Ok(i) => i,
+            Err(i) => {
+                if i == 0 && self.bars.len() >= FP_CAP { return }
+                self.bars.insert(i, (t, Default::default()));
+                if self.bars.len() > FP_CAP { self.bars.pop_front(); i - 1 } else { i }
             }
         };
+        let bar = &mut self.bars[i];
         let c = bar.1.entry((px / self.bin).round() as i64).or_default();
         if side == Side::Buy { c.0 += qty } else { c.1 += qty }
     }
@@ -563,6 +767,10 @@ pub struct Agg {
     pending: HashMap<(Exchange, Market), Vec<Msg>>,
     /// venues whose series were seeded from history
     seeded: std::collections::HashSet<(Exchange, Market)>,
+    /// minutes of recorded heatmap (kind 0) and footprint (kind 1) rows already added per venue: both are summed, so a
+    /// refetched today (`server_hist::today` again, to fill the minutes its first copy had not built yet) must not add
+    /// a minute twice
+    recorded_mins: HashMap<(Exchange, Market, u8), std::collections::HashSet<i64>>,
     /// most recent trades across spot/perp venues, newest last
     pub trades: VecDeque<Tick>,
     /// trades of at least BIG_USD, kept longer than the full tape (which turns over in seconds)
@@ -655,9 +863,17 @@ pub fn quote_of(ex: Exchange, _market: Market) -> &'static str {
 
 impl Agg {
     pub fn on(&mut self, m: &Msg) {
+        // the server's per-base records (relay mode) belong to no venue
+        match &m.ev {
+            Event::OptStat { iv30, rr25 } => { self.add_opt_hist([(m.ts.div_euclid(BAR_MS) * BAR_MS, OptStat { iv30: *iv30, rr25: *rr25 })]); return }
+            Event::Signal { .. } => return, // the engine's signal feed takes it off the same Tx
+            Event::Ticker { .. } => return, // A29: the venue's 24 h ticker is for the picker / scanner (server snapshot), not the chart
+            _ => {}
+        }
         if m.market == Market::Option { return self.on_option(m); }
         if let Some(q) = self.pending.get_mut(&(m.ex, m.market)) {
-            if matches!(m.ev, Event::Trade { .. } | Event::Mark { .. } | Event::OpenInterest { .. } | Event::Liquidation { .. } | Event::LongShort { .. }) {
+            if matches!(m.ev, Event::Trade { .. } | Event::Mark { .. } | Event::OpenInterest { .. } | Event::Liquidation { .. } | Event::LongShort { .. }
+                | Event::Bar { .. } | Event::Flow { .. } | Event::Liqs { .. } | Event::FundingSettled { .. }) {
                 // bounded: a history fetch that never returns must not grow memory forever
                 if q.len() >= PENDING_CAP {
                     q.drain(..PENDING_CAP / 2);
@@ -669,7 +885,7 @@ impl Agg {
         }
         let (ex, mk, ts) = (m.ex, m.market, m.ts);
         let k_usdt = self.usdt(ex, mk);
-        let Agg { venues, series, cvd, seeded, trades, big, fp, l3, scan, .. } = self;
+        let Agg { venues, series, cvd, seeded, trades, big, fp, l3, scan, heat, recorded_mins, .. } = self;
         let v = venues.entry((ex, mk)).or_default();
         if v.symbol.is_none() { v.symbol = Some(m.symbol.clone()); }
         v.ts = ts;
@@ -712,24 +928,22 @@ impl Agg {
                     if let Some(b) = s.at(ts) {
                         // the venue bar takes the trade price; the cross-venue bar only its flow
                         // (its OHLC follows the composite index, see `touch_index`)
-                        if k.0.is_some() { add_trade(b, *px, *qty, *side) } else { add_flow(b, *qty, *side) }
+                        if k.0.is_some() { bar_update(b, *px, *qty, *side) } else { add_flow(b, *qty, *side) }
                         let t = b.t;
                         s.shift_cvd_after(t, signed);
                     }
                 }
             }
             Event::Book { snapshot, bids, asks } => {
-                // 2x the band so the trimmed copy still reaches past the band edge
-                let before = near(&v.book, FLOW_BAND * 2.0);
-                v.book.apply(*snapshot, bids, asks);
+                let flow = apply_flow(&mut v.book, *snapshot, bids, asks);
                 v.fresh = m.recv;
-                if let Some(f) = book_flow(&before, &v.book) {
+                if let Some(f) = flow {
                     for k in [(Some(ex), mk), (None, mk)] { if let Some(b) = series.entry(k).or_default().at(ts) { b.flow += f; } }
                 }
             }
             Event::Bbo { bid, bid_qty, ask, ask_qty } => { v.bbo = Some([*bid, *bid_qty, *ask, *ask_qty]); v.fresh = m.recv; }
             Event::Mark { mark, index, funding, next_funding_ms } => {
-                v.mark = Some(*mark);
+                (v.mark, v.mark_at) = (Some(*mark), m.recv);
                 if index.is_some() { v.index = *index; }
                 // the settlement time moved forward: the prediction in force has just been settled
                 if let (Some(prev), Some(next)) = (v.next_funding_ms, *next_funding_ms) {
@@ -785,6 +999,53 @@ impl Agg {
             }
             Event::Orders { bids, asks } => { l3.entry((ex, mk)).or_default().exact_snapshot(bids, asks, ts); }
             Event::OrderFill { id, qty } => { if let Some(b) = l3.get_mut(&(ex, mk)) { b.exact_fill(*id, *qty, ts); } }
+            // relay mode (A15): the server's closed minute replaces what this app summed from the relayed book
+            // updates of the same minute (one source per minute, never both); the cross-venue bar moves by the
+            // difference. The forming minute stays the app's own until its record arrives.
+            Event::Flow { flow } => {
+                if let Some(b) = series.entry((Some(ex), mk)).or_default().at(ts) {
+                    let d = *flow - b.flow;
+                    b.flow = *flow;
+                    if let Some(g) = series.entry((None, mk)).or_default().at(ts) { g.flow += d; }
+                }
+            }
+            // a relay's live recorded minute, once per venue: today's files refetched later hold it too (`add_recorded`)
+            Event::Heat { bin, lo, qty } => if recorded_mins.entry((ex, mk, 0)).or_default().insert(ts.div_euclid(BAR_MS) * BAR_MS) {
+                heat.entry(mk).or_default().minute(ts, *bin, *lo, qty, k_usdt)
+            },
+            // the server's closed bar replaces the one summed from the relayed trades (a dropped trade would leave
+            // it short); its taker split moves this and every later bar's CVD by the difference
+            Event::Bar { o, h, l, c, vol, buy } => {
+                let sell = (vol - buy).max(0.0);
+                let s = series.entry((Some(ex), mk)).or_default();
+                if let Some(b) = s.at(ts) {
+                    let (dv, db, ds) = (vol - b.vol, buy - b.buy, sell - b.sell);
+                    let d = db - ds;
+                    if *vol > 0.0 { (b.o, b.h, b.l, b.c) = (*o, *h, *l, *c); v.last = Some(*c); }
+                    (b.vol, b.buy, b.sell) = (*vol, *buy, sell);
+                    b.cvd += d;
+                    let t = b.t;
+                    s.shift_cvd_after(t, d);
+                    v.cvd += d;
+                    *cvd.entry(mk).or_default() += d;
+                    let g = series.entry((None, mk)).or_default();
+                    if let Some(b) = g.at(ts) { b.vol += dv; b.buy += db; b.sell += ds; b.cvd += d; g.shift_cvd_after(t, d); }
+                }
+            }
+            // the minute's liquidations as the server recorded them replace the relayed ones of that minute
+            Event::Liqs { qty, buy, .. } => {
+                let (long, short) = qty.iter().zip(buy).fold((0.0, 0.0), |(l, s), (q, b)| if *b { (l, s + q) } else { (l + q, s) });
+                if let Some(b) = series.entry((Some(ex), mk)).or_default().at(ts) {
+                    let (dl, ds) = (long - b.liq_long, short - b.liq_short);
+                    (b.liq_long, b.liq_short) = (long, short);
+                    if let Some(g) = series.entry((None, mk)).or_default().at(ts) { g.liq_long += dl; g.liq_short += ds; }
+                }
+            }
+            Event::FundingSettled { rate } => {
+                v.funding_settled = Some(*rate);
+                if let Some(b) = series.entry((Some(ex), mk)).or_default().at(ts) { b.funding_settled = Some(*rate); }
+            }
+            Event::Algo(a) => scan.record(ex, mk, m.recv, std::slice::from_ref(a)),
             _ => {}
         }
         if matches!(m.ev, Event::Trade { .. } | Event::Bbo { .. }) { self.touch_index(mk, ts); }
@@ -1012,7 +1273,45 @@ impl Agg {
         }
     }
 
+    /// The server's closed minutes of `h` replace the flow of the bars this chart holds, as a live `Event::Flow`
+    /// does: never added, so it may run again (today reaches the bars through the history when it is fetched in
+    /// time, through `add_recorded` when it arrives later, and when a venue's bars are seeded after it arrived).
+    pub fn fold_flow(&mut self, ex: Exchange, market: Market, h: &History) {
+        for &(t, f) in &h.flow {
+            let Some(b) = self.series.get_mut(&(Some(ex), market)).and_then(|s| { let i = s.bars.binary_search_by_key(&t, |b| b.t).ok()?; s.bars.get_mut(i) }) else { continue };
+            let d = f - b.flow;
+            b.flow = f;
+            if let Some(g) = self.series.get_mut(&(None, market)).and_then(|s| { let i = s.bars.binary_search_by_key(&t, |b| b.t).ok()?; s.bars.get_mut(i) }) { g.flow += d; }
+        }
+    }
+
     /// Returns the open time of the last history minute kept (i64::MIN if none).
+    /// The server's recorded heatmap minutes, algo detections and footprint rows (relay mode) behind the live ones: from
+    /// the past days at seeding, and from today's files whenever they arrive (`server_hist::today`, A32 / A33).
+    pub fn add_recorded(&mut self, ex: Exchange, market: Market, h: &History) {
+        let k = self.usdt(ex, market);
+        self.fold_flow(ex, market, h);
+        if !h.heat.is_empty() {
+            let seen = self.recorded_mins.entry((ex, market, 0)).or_default();
+            let hm = self.heat.entry(market).or_default();
+            for (t, bin, lo, q) in &h.heat { if seen.insert(t.div_euclid(BAR_MS) * BAR_MS) { hm.minute(*t, *bin, *lo, q, k); } }
+        }
+        self.scan.record(ex, market, now_ms(), &h.algo);
+        // the kept window, per venue and across venues (in USDT); a minute's rows arrive together, so a minute seen
+        // before is skipped whole
+        let since = now_ms() - FP_CAP as i64 * BAR_MS;
+        let seen_fp = self.recorded_mins.entry((ex, market, 1)).or_default();
+        let new: std::collections::HashSet<i64> = h.fp.iter().map(|r| r.0).filter(|t| *t >= since && !seen_fp.contains(t)).collect();
+        seen_fp.extend(new.iter().copied());
+        for &(t, px, b, s) in h.fp.iter().filter(|r| new.contains(&r.0)) {
+            for (key, p) in [((Some(ex), market), px), ((None, market), px * k)] {
+                let f = self.fp.entry(key).or_default();
+                f.add(t, p, b, Side::Buy);
+                f.add(t, p, s, Side::Sell);
+            }
+        }
+    }
+
     fn seed_history(&mut self, ex: Exchange, market: Market, h: &History) -> i64 {
         self.seeded.insert((ex, market));
         let mut bars = history_bars(h);
@@ -1022,6 +1321,7 @@ impl Agg {
         let covered = bars.last().map_or(i64::MIN, |b| b.t);
         let last = bars.last().cloned();
         let offset = self.series.entry((Some(ex), market)).or_default().seed(bars);
+        self.add_recorded(ex, market, h);
         let v = self.venues.entry((ex, market)).or_default();
         v.cvd += offset;
         if let Some(b) = last {
@@ -1178,16 +1478,27 @@ impl Agg {
     /// Load saved option stats for `base` (minutes within the bar window); later samples save there.
     pub fn load_opt_hist(&mut self, base: &str) {
         self.opt_base = base.to_string();
-        let min = now_ms() - BAR_CAP as i64 * BAR_MS;
         let saved: Vec<(i64, OptStat)> = crate::db::hist_get(&opt_hist_key(base)).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        self.opt_min.extend(saved.into_iter().filter(|(t, _)| *t >= min));
+        self.add_opt_hist(saved);
+    }
+
+    /// Option stats of past minutes (the db's, the core server's base-days in relay mode): those within the bar
+    /// window; a minute already held takes the newer source.
+    pub fn add_opt_hist(&mut self, rows: impl IntoIterator<Item = (i64, OptStat)>) {
+        let min = now_ms() - BAR_CAP as i64 * BAR_MS;
+        self.opt_min.extend(rows.into_iter().filter(|(t, _)| *t >= min));
+    }
+
+    /// The option stats at `now`: each the median across the option venues' chains (the core server's minute stats too).
+    pub fn opt_stat(&self, now: i64) -> OptStat {
+        OptStat { iv30: median(self.chains.values().filter_map(|c| c.iv30(now)).collect()), rr25: median(self.chains.values().filter_map(|c| c.rr25(now)).collect()) }
     }
 
     /// Sample the option stats into the current minute (every OPT_SAMPLE_MS at most).
     fn sample_opt(&mut self, now: i64) {
         if now - self.opt_at < OPT_SAMPLE_MS { return; }
         self.opt_at = now;
-        let st = OptStat { iv30: median(self.chains.values().filter_map(|c| c.iv30(now)).collect()), rr25: median(self.chains.values().filter_map(|c| c.rr25(now)).collect()) };
+        let st = self.opt_stat(now);
         if st.iv30.is_none() && st.rr25.is_none() { return; }
         self.opt_min.insert(now.div_euclid(BAR_MS) * BAR_MS, st);
         while self.opt_min.len() > BAR_CAP { self.opt_min.pop_first(); }
@@ -1271,6 +1582,14 @@ pub fn nice(x: f64) -> f64 {
 mod tests {
 
     #[test]
+    fn bar_update_opens_on_first_trade_and_splits_sides() {
+        let mut b = super::Bar::default();
+        super::bar_update(&mut b, 100.0, 10.0, crate::Side::Buy);
+        super::bar_update(&mut b, 90.0, 5.0, crate::Side::Sell);
+        assert_eq!((b.o, b.h, b.l, b.c, b.vol, b.buy, b.sell, b.cvd), (100.0, 100.0, 90.0, 90.0, 15.0, 10.0, 5.0, 5.0));
+    }
+
+    #[test]
     fn panic_peaks_in_a_crash() {
         use super::*;
         let bar = |t: i64, c: f64, oi: f64, sell: f64| Bar { t, o: c, h: c, l: c, c, vol: 10.0, buy: 10.0 - sell, sell, oi: Some(oi), funding_h: Some((c - 99.0) * 1e-5), basis_bps: Some(c - 98.0), ..Default::default() };
@@ -1297,6 +1616,202 @@ mod tests {
         let all = f.range(0, 180_000);
         assert_eq!((all[&10000], all[&10002]), ((2.0, 2.0), (3.0, 0.0)));
         assert!(f.range(120_000, 180_000).get(&10000).is_none());
+        // A33: an older minute (the server's history after live trades) is inserted in order, not dropped
+        f.add(0, 100.0, 4.0, Side::Sell);
+        assert_eq!(f.bars.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 60_000, 120_000]);
+        assert_eq!(f.bars[0].1[&10000], (0.0, 4.0));
+        // full: a minute older than all kept is dropped; an older one inside the window still lands in its bar
+        let (mut g, t0) = (Footprint::default(), 1_200_000);
+        for i in 0..FP_CAP as i64 { g.add(t0 + i * 60_000, 50.0, 1.0, Side::Buy) }
+        g.add(0, 50.0, 1.0, Side::Buy);
+        assert_eq!((g.bars.len(), g.bars[0].0), (FP_CAP, t0));
+        g.add(t0 + 30_000, 50.0, 1.0, Side::Sell);
+        assert_eq!((g.bars.len(), g.bars[0].0, g.bars[0].1[&10000]), (FP_CAP, t0, (1.0, 1.0)));
+    }
+
+    // the implementation before Levels (a cloned near Book per update): the equivalence reference
+    use super::{band, Book, Flow, FLOW_BAND};
+    /// Flow between two states of one venue's book. Only prices inside both books' ranges count: a
+    /// top-N snapshot says nothing about levels beyond its deepest one. None when the books share too few prices (a resubscribe, a regroup
+    /// like Hyperliquid's sig-figs switch), which is a reset, not flow.
+    /// The part of `b` within `band` of its mid, as its own book (what `book_flow` needs from the
+    /// previous state, without cloning a full-depth book on every update).
+    fn near_ref(b: &Book, band: f64) -> Book {
+        let mut out = Book::default();
+        if let (Some((bb, _)), Some((ba, _))) = (b.best_bid(), b.best_ask()) {
+            let mid = (bb + ba) / 2.0;
+            let bids: Vec<_> = b.bids().take_while(|l| l.0 >= mid * (1.0 - band)).collect();
+            let asks: Vec<_> = b.asks().take_while(|l| l.0 <= mid * (1.0 + band)).collect();
+            out.apply(true, &bids, &asks);
+        }
+        out
+    }
+
+    /// Applies one update to a venue's book and returns the flow it made: `Agg::on` and the core server's shard (A15)
+    /// both feed `book_flow` through here, so the stored series is the client's.
+    fn apply_flow_ref(book: &mut Book, snapshot: bool, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> Option<Flow> {
+        // 2x the band so the trimmed copy still reaches past the band edge
+        let before = near_ref(book, FLOW_BAND * 2.0);
+        book.apply(snapshot, bids, asks);
+        book_flow_ref(&before, book)
+    }
+
+    fn book_flow_ref(old: &Book, new: &Book) -> Option<Flow> {
+        let ((ob, obq), (oa, oaq)) = (old.best_bid()?, old.best_ask()?);
+        let ((nb, nbq), (na, naq)) = (new.best_bid()?, new.best_ask()?);
+        if !(ob < oa && nb < na) { return None; }
+        let mid = (ob + oa) / 2.0;
+        let mut f = Flow {
+            ofi: if nb >= ob { nbq } else { 0.0 } - if nb <= ob { obq } else { 0.0 } - if na <= oa { naq } else { 0.0 } + if na >= oa { oaq } else { 0.0 },
+            ..Default::default()
+        };
+        // the far end of the BTreeMap, not `bids().last()`: that walks every level of a full-depth book
+        let deepest = |b: &Book, bid: bool| if bid { b.bids.deepest() } else { b.asks.deepest() };
+        let (mut seen, mut shared) = (0usize, 0usize);
+        for bid in [true, false] {
+            let (Some(od), Some(nd)) = (deepest(old, bid), deepest(new, bid)) else { continue };
+            // open toward the touch: a new best bid above the old mid must count as an add, or its later
+            // removal shows up alone and every up-move reads as pulled bids
+            let (lo, hi) = if bid { ((mid * (1.0 - FLOW_BAND)).max(od).max(nd), f64::INFINITY) } else { (0.0, (mid * (1.0 + FLOW_BAND)).min(od).min(nd)) };
+            let (o, n) = if bid { (band(old.bids(), lo, hi), band(new.bids(), lo, hi)) } else { (band(old.asks(), lo, hi), band(new.asks(), lo, hi)) };
+            seen += n.len();
+            // both run in the side's price order: a merge pairs equal prices (no hashing per update)
+            let ahead = |a: f64, b: f64| if bid { a > b } else { a < b };
+            let (mut i, mut j, mut add, mut rm) = (0, 0, 0.0, 0.0);
+            while i < o.len() || j < n.len() {
+                let d = match (o.get(i), n.get(j)) {
+                    (Some(x), Some(y)) if x.0 == y.0 => { shared += 1; (i, j) = (i + 1, j + 1); y.1 - x.1 }
+                    (Some(x), Some(y)) if ahead(x.0, y.0) => { i += 1; -x.1 }
+                    (Some(x), None) => { i += 1; -x.1 }
+                    (_, Some(y)) => { j += 1; y.1 }
+                    (None, None) => unreachable!(),
+                };
+                if d > 0.0 { add += d } else { rm -= d }
+            }
+            if bid { f.add_bid = add; f.rm_bid = rm } else { f.add_ask = add; f.rm_ask = rm }
+        }
+        (seen > 0 && shared * 2 >= seen).then_some(f)
+    }
+
+
+    /// delta_flow (deltas) and Levels::near + flow (snapshots) == the cloned-Book implementation, bit for bit, over
+    /// random snapshots and deltas (prices named twice in one update, qtys re-sent unchanged, band edges set by the
+    /// band and by the book's depth all occur)
+    #[test]
+    fn apply_flow_matches_the_cloned_book_reference() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let (mut a, mut b) = (Book::default(), Book::default());
+        let (mut flows, mut nones) = (0, 0);
+        for step in 0..20_000 {
+            // a touch that moves a few ticks around 100 (bids at or below it, asks above): flow most steps, resets on the snapshots
+            let touch = 100.0 + (rnd() % 5) as f64 * 0.01;
+            let lv = |r: &mut dyn FnMut() -> u64, bid: bool| -> Vec<(f64, f64)> {
+                (0..1 + r() % 12).map(|_| {
+                    let k = (r() % 60) as f64 * 0.01;
+                    let px = if bid { touch - k } else { touch + 0.01 + k };
+                    ((px * 100.0).round() / 100.0, if r() % 4 == 0 { 0.0 } else { (1 + r() % 50) as f64 * 0.1 })
+                }).collect()
+            };
+            let snapshot = step % 500 == 0;
+            let (bids, asks) = (lv(&mut rnd, true), lv(&mut rnd, false));
+            // levels the other side now crosses are deleted, as a venue's book never crosses
+            let (bb, ba) = (bids.iter().map(|l| l.0).fold(0.0, f64::max), asks.iter().map(|l| l.0).fold(f64::MAX, f64::min));
+            let (bids, asks): (Vec<_>, Vec<_>) = (bids.into_iter().chain(a.bids().filter(|l| l.0 >= ba).map(|l| (l.0, 0.0))).collect(),
+                asks.into_iter().chain(a.asks().filter(|l| l.0 <= bb).map(|l| (l.0, 0.0))).collect());
+            let (x, y) = (super::apply_flow(&mut a, snapshot, &bids, &asks), apply_flow_ref(&mut b, snapshot, &bids, &asks));
+            let bits = |f: Option<Flow>| f.map(|f| [f.add_bid, f.add_ask, f.rm_bid, f.rm_ask, f.ofi].map(f64::to_bits));
+            assert_eq!(bits(x), bits(y), "step {step}");
+            if x.is_some() { flows += 1 } else { nones += 1 }
+        }
+        assert!(flows > 1000 && nones > 10, "{flows} flows, {nones} resets");
+    }
+
+    /// The delta path's corners against the reference: a delta on an empty book, a price named twice (qty before the
+    /// first, after the last), a touch outside 2x the band (the copy is empty: no flow), a side emptied, a reset
+    /// (too few shared prices), and a deep book whose band edge is the band, not its depth.
+    #[test]
+    fn delta_flow_corners_match_the_reference() {
+        let bits = |f: Option<Flow>| f.map(|f| [f.add_bid, f.add_ask, f.rm_bid, f.rm_ask, f.ofi].map(f64::to_bits));
+        let (mut a, mut b) = (Book::default(), Book::default());
+        let mut both = |snapshot: bool, bids: &[(f64, f64)], asks: &[(f64, f64)]| {
+            let (x, y) = (super::apply_flow(&mut a, snapshot, bids, asks), apply_flow_ref(&mut b, snapshot, bids, asks));
+            assert_eq!(bits(x), bits(y), "{snapshot} {bids:?} {asks:?}");
+            assert!(a.bids().eq(b.bids()) && a.asks().eq(b.asks()));
+            x
+        };
+        assert_eq!(both(false, &[(100.0, 1.0)], &[(101.0, 1.0)]), None);
+        // a deep book: 2% each side at 1 cent, far past the 0.25% band
+        let deep: Vec<(f64, f64)> = (1..=200).map(|i| (100.0 - i as f64 * 0.01, 1.0 + i as f64 * 0.01)).collect();
+        let deep_a: Vec<(f64, f64)> = (1..=200).map(|i| (100.0 + i as f64 * 0.01, 2.0 + i as f64 * 0.01)).collect();
+        both(true, &deep, &deep_a);
+        // named twice: 99.98 ends at 3.5 (was 1.02); 100.1 added then deleted; 99.5 re-sent unchanged; 101.5 is deleted
+        assert!(both(false, &[(99.98, 0.7), (99.98, 3.5), (99.5, 1.5), (100.1, 2.0), (100.1, 0.0)], &[(101.5, 0.0), (100.01, 2.5)]).is_some());
+        // levels past the band do not count
+        assert_eq!(both(false, &[(98.5, 9.0)], &[(101.9, 9.0)]), Some(Flow { ofi: 0.0, ..Default::default() }));
+        // a reset: every band price replaced by one half a tick off, both sides
+        let shift = |sign: f64| (1..=30).map(|i| (100.0 + sign * i as f64 * 0.01, 0.0)).chain((1..=30).map(|i| (100.0 + sign * i as f64 * 0.01 + sign * 0.005, 1.0))).collect::<Vec<_>>();
+        assert_eq!(both(false, &shift(-1.0), &shift(1.0)), None);
+        // a touch outside 2x the band: no flow, the book still applies
+        both(true, &[(90.0, 1.0)], &[(110.0, 1.0)]);
+        assert_eq!(both(false, &[(90.5, 1.0)], &[]), None);
+        // a side emptied
+        both(true, &[(100.0, 1.0)], &[(100.1, 1.0)]);
+        assert_eq!(both(false, &[(100.0, 0.0)], &[]), None);
+        assert_eq!(a.depth(), (0, 1));
+    }
+
+    /// Snapshots against the reference, bit for bit, with the book equal to one built from the snapshot alone: 20-level
+    /// best-first ladders (`snapshot_flow`, `Book::apply` keeping named prices in place), the same with bids reversed, a
+    /// price named twice and a deletion (the band copy; asks kept in place, bids cleared), an empty side, and deltas
+    /// between them.
+    #[test]
+    fn snapshot_flow_matches_the_reference() {
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let bits = |f: Option<Flow>| f.map(|f| [f.add_bid, f.add_ask, f.rm_bid, f.rm_ask, f.ofi].map(f64::to_bits));
+        let (mut a, mut b) = (Book::default(), Book::default());
+        let mut fast = 0;
+        for step in 0..8_000 {
+            let touch = 100.0 + (rnd() % 7) as f64 * 0.01;
+            // a quarter of the ladder's levels missing (snapshots), or a third of them named (deltas, a quarter deleting)
+            let ladder = |r: &mut dyn FnMut() -> u64, bid: bool, delta: bool| -> Vec<(f64, f64)> {
+                let mut out = vec![];
+                for k in 0..20 {
+                    if !(if delta { r() % 3 == 0 } else { r() % 4 != 0 }) { continue }
+                    let px = if bid { touch - k as f64 * 0.01 } else { touch + 0.01 + k as f64 * 0.01 };
+                    out.push(((px * 100.0).round() / 100.0, if delta && r() % 4 == 0 { 0.0 } else { (1 + r() % 50) as f64 * 0.1 }));
+                }
+                out
+            };
+            let kind = step % 4;
+            let (mut bids, mut asks) = (ladder(&mut rnd, true, kind == 3), ladder(&mut rnd, false, kind == 3));
+            match kind {
+                2 => {
+                    bids.reverse();
+                    if let Some(&(p, _)) = asks.first() { asks.insert(0, (p, 9.9)) }
+                    asks.push((touch + 0.5, 0.0));
+                }
+                3 => {
+                    // levels the other side now crosses are deleted, as a venue's book never crosses
+                    let (bb, ba) = (bids.iter().map(|l| l.0).fold(0.0, f64::max), asks.iter().map(|l| l.0).fold(f64::MAX, f64::min));
+                    bids.extend(a.bids().filter(|l| l.0 >= ba).map(|l| (l.0, 0.0)));
+                    asks.extend(a.asks().filter(|l| l.0 <= bb).map(|l| (l.0, 0.0)));
+                }
+                _ => if step % 97 == 0 { asks.clear() },
+            }
+            let snapshot = kind != 3;
+            let (x, y) = (super::apply_flow(&mut a, snapshot, &bids, &asks), apply_flow_ref(&mut b, snapshot, &bids, &asks));
+            assert_eq!(bits(x), bits(y), "step {step}");
+            assert!(a.bids().eq(b.bids()) && a.asks().eq(b.asks()), "step {step}");
+            if snapshot {
+                let mut fresh = Book::default();
+                fresh.apply(true, &bids, &asks);
+                assert!(a.bids().eq(fresh.bids()) && a.asks().eq(fresh.asks()), "step {step}");
+            }
+            if kind < 2 && x.is_some() { fast += 1 }
+        }
+        assert!(fast > 1000, "{fast} best-first snapshots with flow");
     }
 
     #[test]
@@ -1321,7 +1836,7 @@ mod tests {
     #[test]
     fn aligned_book_never_crosses_on_a_stale_bbo() {
         let mut a = Agg::default();
-        let m = |ex, ev| Msg { ex, market: Market::Perp, symbol: "X".into(), ts: 1, recv: 1, ev };
+        let m = |ex, ev| Msg { ex, market: Market::Perp, symbol: "X".into(), ts: 1, recv: 1, ev, by: None };
         let book = |b: f64, k: f64| Event::Book { snapshot: true, bids: vec![(b, 1.0)], asks: vec![(k, 1.0)] };
         a.on(&m(Exchange::Bybit, book(100.0, 100.2)));
         // a newer BBO far above the book snapshot (the BBO stream runs ahead of depth)
@@ -1338,7 +1853,7 @@ mod tests {
     use super::*;
 
     fn msg(ex: Exchange, market: Market, symbol: &str, ts: i64, ev: Event) -> Msg {
-        Msg { ex, market, symbol: symbol.into(), ts, recv: ts, ev }
+        Msg { ex, market, symbol: symbol.into(), ts, recv: ts, ev, by: None }
     }
 
     #[test]
@@ -1677,7 +2192,7 @@ mod tests {
     #[test]
     fn stale_venue_leaves_index_book_and_basis() {
         let mut a = Agg::default();
-        let at = |ex, market, recv: i64, ev| Msg { ex, market, symbol: "X".into(), ts: recv, recv, ev };
+        let at = |ex, market, recv: i64, ev| Msg { ex, market, symbol: "X".into(), ts: recv, recv, ev, by: None };
         let bbo = |b: f64| Event::Bbo { bid: b, bid_qty: 1.0, ask: b + 0.2, ask_qty: 1.0 };
         let book = |b: f64| Event::Book { snapshot: true, bids: vec![(b, 1.0)], asks: vec![(b + 0.2, 1.0)] };
         for (ex, px) in [(Exchange::Bybit, 100.0), (Exchange::Okx, 110.0)] {
@@ -1701,7 +2216,7 @@ mod tests {
         let done = (now - 3 * BAR_MS).div_euclid(BAR_MS) * BAR_MS; // a complete minute
         let forming = now.div_euclid(BAR_MS) * BAR_MS;
         a.expect_history(ex, mk);
-        let trade = |ts| Msg { ex, market: mk, symbol: "X".into(), ts, recv: ts, ev: Event::Trade { px: 100.0, qty: 1.0, side: Side::Buy } };
+        let trade = |ts| Msg { ex, market: mk, symbol: "X".into(), ts, recv: ts, ev: Event::Trade { px: 100.0, qty: 1.0, side: Side::Buy }, by: None };
         a.on(&trade(done + 1_000));
         a.on(&trade(forming + 1));
         // the REST klines already hold that trade (complete minute) and part of the forming one
@@ -1712,5 +2227,122 @@ mod tests {
         assert_eq!(vol(done), Some(1.0));
         assert_eq!(vol(forming), Some(1.0));
         assert_eq!(a.venues[&(ex, mk)].cvd, 2.0);
+    }
+
+    /// Today's server files arriving after the chart was seeded: their flow fills the seeded minutes once, however
+    /// often they arrive (the OFI pane was empty from midnight until the app opened when today missed the history wait)
+    #[test]
+    fn late_server_today_fills_seeded_flow_once() {
+        let (ex, mk) = (Exchange::Binance, Market::Perp);
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let k = |t: i64| Kline { t, o: 100.0, h: 100.0, l: 100.0, c: 100.0, vol: 1.0, buy: None };
+        a.expect_history(ex, mk);
+        a.load_history(ex, mk, &History { klines: vec![k(t0), k(t0 + BAR_MS)], ..Default::default() });
+        a.finish_history();
+        let f = Flow { ofi: -4.0, add_bid: 2.0, ..Default::default() };
+        let today = History { flow: vec![(t0, f), (t0 + 9 * BAR_MS, f)], ..Default::default() };
+        let at = |a: &Agg, e: Option<Exchange>, t: i64| a.series[&(e, mk)].bars.iter().find(|b| b.t == t).unwrap().flow;
+        for _ in 0..2 { a.add_recorded(ex, mk, &today); }
+        assert_eq!((at(&a, Some(ex), t0), at(&a, None, t0).ofi), (f, -4.0));
+        // a minute the chart does not hold is not created
+        assert!(a.series[&(Some(ex), mk)].bars.iter().all(|b| b.t != t0 + 9 * BAR_MS));
+    }
+
+    /// Today refetched to fill the minutes its first copy lacked: a heatmap / footprint minute already added is not
+    /// summed again, a new one (and older past days arriving later) is added.
+    #[test]
+    fn refetched_today_adds_each_recorded_minute_once() {
+        let (ex, mk) = (Exchange::Binance, Market::Perp);
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let heat = |t: i64| (t, 1.0, 100, vec![5.0f32]);
+        let now = now_ms() / BAR_MS * BAR_MS;
+        let first = History { heat: vec![heat(t0)], fp: vec![(now, 100.0, 2.0, 1.0)], ..Default::default() };
+        a.add_recorded(ex, mk, &first);
+        let again = History { heat: vec![heat(t0), heat(t0 + BAR_MS)], fp: vec![(now, 100.0, 2.0, 1.0), (now + BAR_MS, 100.0, 1.0, 0.0)], ..Default::default() };
+        a.add_recorded(ex, mk, &again);
+        let qty = |a: &Agg, t: i64| a.heat[&mk].mins[&t].1[0];
+        assert_eq!((qty(&a, t0), qty(&a, t0 + BAR_MS)), (5.0, 5.0));
+        // a minute the relay streamed live is not added again from a refetched today
+        let live_t = t0 + 2 * BAR_MS;
+        a.on(&msg(ex, mk, "X", live_t, Event::Heat { bin: 1.0, lo: 100, qty: vec![5.0] }));
+        a.add_recorded(ex, mk, &History { heat: vec![heat(live_t)], ..Default::default() });
+        assert_eq!(qty(&a, live_t), 5.0);
+        // the past days, older than what came first, still go in
+        a.add_recorded(ex, mk, &History { heat: vec![heat(t0 - BAR_MS)], ..Default::default() });
+        assert_eq!(qty(&a, t0 - BAR_MS), 5.0);
+        let fp_total: f64 = a.fp[&(Some(ex), mk)].range(now, now + 2 * BAR_MS).values().map(|(b, s)| b + s).sum();
+        assert_eq!(fp_total, 4.0);
+    }
+
+    /// The race 0.4.6 still lost: today arrives after the history stopped waiting but before the venue's bars are
+    /// seeded (its fold finds no bars); the fold the engine runs right after seeding fills them.
+    #[test]
+    fn today_before_the_seed_fills_once_seeded() {
+        let (ex, mk) = (Exchange::Okx, Market::Perp);
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let k = |t: i64| Kline { t, o: 100.0, h: 100.0, l: 100.0, c: 100.0, vol: 1.0, buy: None };
+        let f = Flow { ofi: 7.0, ..Default::default() };
+        let today = History { flow: vec![(t0, f)], ..Default::default() };
+        a.expect_history(ex, mk);
+        a.add_recorded(ex, mk, &today);
+        a.load_history(ex, mk, &History { klines: vec![k(t0), k(t0 + BAR_MS)], ..Default::default() });
+        a.finish_history();
+        let at = |a: &Agg, e: Option<Exchange>| a.series[&(e, mk)].bars.iter().find(|b| b.t == t0).unwrap().flow.ofi;
+        assert_eq!(at(&a, Some(ex)), 0.0);
+        a.fold_flow(ex, mk, &today);
+        assert_eq!((at(&a, Some(ex)), at(&a, None)), (7.0, 7.0));
+    }
+
+    /// Relay mode (A5 / A15): the server's record of a closed minute replaces what the app summed from the relayed
+    /// stream for that minute (never added to it), the cross-venue bar moves by the difference, and the forming minute
+    /// stays the app's own.
+    #[test]
+    fn server_minute_replaces_the_apps_own_sum() {
+        let (ex, mk) = (Exchange::Binance, Market::Perp);
+        let mut a = Agg::default();
+        let t0 = 1_000 * BAR_MS;
+        let m = |ts, ev| msg(ex, mk, "X", ts, ev);
+        let book = |ts, bq: f64| m(ts, Event::Book { snapshot: true, bids: vec![(100.0, bq)], asks: vec![(100.1, 5.0)] });
+        a.on(&book(t0, 5.0));
+        a.on(&book(t0 + 1_000, 8.0)); // +3 at the bid
+        a.on(&m(t0 + 2_000, Event::Trade { px: 100.0, qty: 2.0, side: Side::Buy }));
+        a.on(&m(t0 + 3_000, Event::Liquidation { px: 100.0, qty: 1.0, side: Side::Sell }));
+        a.on(&book(t0 + BAR_MS + 1_000, 9.0)); // the forming minute: +1
+        let at = |a: &Agg, k: Option<Exchange>, t: i64| a.series[&(k, mk)].bars.iter().find(|b| b.t == t).cloned().unwrap();
+        assert_eq!((at(&a, Some(ex), t0).flow.add_bid, at(&a, None, t0).flow.add_bid), (3.0, 3.0));
+        // the server's minute: flow 2.5 (a relayed delta was lost), bar 3 traded of which 2 bought, 1.5 longs liquidated
+        let f = Flow { add_bid: 2.5, ..Default::default() };
+        a.on(&m(t0, Event::Flow { flow: f }));
+        a.on(&m(t0, Event::Bar { o: 100.0, h: 100.5, l: 99.5, c: 100.2, vol: 3.0, buy: 2.0 }));
+        a.on(&m(t0, Event::Liqs { ts: vec![t0 + 3_000, t0 + 4_000], px: vec![100.0, 99.9], qty: vec![1.0, 0.5], buy: vec![false, false] }));
+        let (v, g) = (at(&a, Some(ex), t0), at(&a, None, t0));
+        assert_eq!((v.flow, g.flow.add_bid), (f, 2.5));
+        assert_eq!((v.vol, v.buy, v.sell, v.c, v.cvd), (3.0, 2.0, 1.0, 100.2, 1.0));
+        assert_eq!((g.vol, g.buy, g.sell, g.cvd), (3.0, 2.0, 1.0, 1.0));
+        assert_eq!((v.liq_long, v.liq_short, g.liq_long), (1.5, 0.0, 1.5));
+        // CVD runs on from the replaced minute: the later bar carries the server's +1, not the app's +2
+        assert_eq!((at(&a, Some(ex), t0 + BAR_MS).cvd, a.venues[&(ex, mk)].cvd, a.cvd_total(mk)), (1.0, 1.0, 1.0));
+        // the forming minute is untouched
+        assert_eq!(at(&a, Some(ex), t0 + BAR_MS).flow.add_bid, 1.0);
+        // the same record again changes nothing (replace, never add)
+        a.on(&m(t0, Event::Flow { flow: f }));
+        a.on(&m(t0, Event::Bar { o: 100.0, h: 100.5, l: 99.5, c: 100.2, vol: 3.0, buy: 2.0 }));
+        assert_eq!((at(&a, Some(ex), t0).flow, at(&a, None, t0).vol, at(&a, None, t0).cvd), (f, 3.0, 1.0));
+        // the heatmap: the server's minute replaces the 1 s samples of that minute only
+        let mut h = Heatmap { bin: 1.0, ..Default::default() };
+        for ts in [t0, t0 + 30_000, t0 + BAR_MS] { h.cols.push_back((ts, vec![(100, 4.0)])); }
+        // the venue's bin 0.5 from 200: prices 100, 100.5, 101 -> this heatmap's bins 100, 101 (half rounds up), 101
+        h.minute(t0, 0.5, 200, &[2.0, 0.0, 6.0], 1.0);
+        assert_eq!(h.cols.iter().map(|c| c.0).collect::<Vec<_>>(), vec![t0 + BAR_MS]);
+        assert_eq!(h.mins[&t0], (100, vec![2.0, 6.0]));
+        let cols: Vec<i64> = h.columns_since(i64::MIN).map(|c| c.0).collect();
+        assert_eq!(cols, vec![t0, t0 + BAR_MS]);
+        // a second venue's minute sums into the same column (USDT factor applied); the generation moves each time
+        let g0 = h.ver;
+        h.minute(t0 + 5, 1.0, 100, &[1.0], 1.0);
+        assert_eq!((h.mins[&t0].1[0], h.ver), (3.0, g0 + 1));
     }
 }

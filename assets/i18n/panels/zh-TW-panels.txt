@@ -201,3 +201,5 @@ Quit Depth = 結束 Depth
 Show in the menu bar = 在選單列顯示
 Show in the notification area = 在通知區域顯示
 The current coin's price and your positions' PnL, readable without switching to Depth. = 目前幣種的價格和持倉盈虧，不用切回 Depth 也能看到。
+Core Server = 核心伺服器
+Auto: direct, a slow or blocked venue moves to the server. Trading through the server leaves from the server's IP (whitelist it on your API keys). = Auto：直連，慢或被拒的交易所切到伺服器。經伺服器交易時從伺服器的 IP 出去（加進 API key 白名單）。

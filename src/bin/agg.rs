@@ -2,6 +2,11 @@
 //! Streams spot, perp and options for `base` from every exchange into one `Agg`, prints the
 //! cross-venue view every 5s, then runs sanity checks. Non-zero exit if a check fails.
 //! ponytail: margin is not streamed here (the margin connectors only poll borrow rates; the books are spot's); run `probe <ex> margin` for those.
+//! Env: T1_EX=binance,okx,.. and T1_MARKETS=spot,perp,option limit venues / markets (live and history). Relay mode:
+//! T1_RELAY=<wss://host | ws://127.0.0.1:port> DEPTH_CREDENTIAL=<from key issue> [T1_RELAY_FROM=<minutes of replay>]
+//! [T1_RELAY_SESSIONS=<n>, 0 = one per venue] streams spot + perp from a core server instead (venues it lacks go
+//! direct); options stay direct. At exit: one
+//! `BAR` line per venue perp minute (last 15) and the `RELAY` counters, for diffing a relay run against a direct one.
 use std::time::Duration;
 use depth::{agg::Agg, *};
 
@@ -73,15 +78,40 @@ async fn main() {
     let base = a.first().map(|s| s.to_uppercase()).unwrap_or("BTC".into());
     let secs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let env = |k: &str| std::env::var(k).ok();
+    let venues: Vec<Exchange> = env("T1_EX").map_or(Exchange::ALL.to_vec(), |s| s.split(',').filter_map(Exchange::parse).collect());
+    let markets: Vec<Market> = env("T1_MARKETS").map_or(vec![Market::Spot, Market::Perp, Market::Option], |s| s.split(',').filter_map(Market::parse).collect());
+    let relay = env("T1_RELAY");
+    let status: std::sync::Arc<std::sync::Mutex<relay::Status>> = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(depth::TX_CAP);
     let mut tasks = vec![];
-    for ex in Exchange::ALL {
-        for market in [Market::Spot, Market::Perp, Market::Option] {
+    for &ex in &venues {
+        for &market in &markets {
+            if relay.is_some() && market != Market::Option { continue; }
             tasks.extend(ex::spawn(ex, &Sub { market, base: base.clone(), quote: "USDT".into() }, tx.clone()));
         }
     }
+    if let Some(endpoint) = relay {
+        let cfg = relay::Config { endpoint };
+        // from the environment, never argv (visible in ps)
+        let cred = relay::Credential::parse(&env("DEPTH_CREDENTIAL").expect("DEPTH_CREDENTIAL")).expect("DEPTH_CREDENTIAL");
+        let sessions: usize = env("T1_RELAY_SESSIONS").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let from = env("T1_RELAY_FROM").and_then(|s| s.parse::<i64>().ok()).map(|m| now_ms() - m * 60_000);
+        let live: Vec<Market> = markets.iter().copied().filter(|m| *m != Market::Option).collect();
+        let (venues, status) = (venues.clone(), status.clone());
+        let (sw, target) = tokio::sync::watch::channel(relay::Target { base: base.clone(), from_ms: from, tx: tx.clone(), rt: tokio::runtime::Handle::current() });
+        tokio::spawn(async move {
+            let _sw = sw;
+            let r = relay::run(&cfg, &cred, &live, &venues, sessions, target, &status, |t, direct| {
+                println!("relay direct {direct:?}");
+                direct.iter().flat_map(|&(e, m)| ex::spawn(e, &Sub { market: m, base: t.base.clone(), quote: "USDT".into() }, t.tx.clone())
+                    .into_iter().map(move |h| (e, m, h))).collect()
+            }).await;
+            if let Err(e) = r { println!("relay: {e:#}"); }
+        });
+    }
     // USDT/USD from Kraken and Coinbase books, on its own channel (it is not a BTC venue).
-    let (fx_tx, mut fx_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (fx_tx, mut fx_rx) = tokio::sync::mpsc::channel(depth::TX_CAP);
     for ex in [Exchange::Kraken, Exchange::Coinbase] {
         tasks.extend(ex::spawn(ex, &Sub { market: Market::Spot, base: "USDT".into(), quote: "USD".into() }, fx_tx.clone()));
     }
@@ -92,8 +122,8 @@ async fn main() {
     const MINUTES: usize = 1000;
     let (h_tx, mut h_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut pending = 0;
-    for ex in Exchange::ALL {
-        for market in [Market::Spot, Market::Perp] {
+    for &ex in &venues {
+        for market in [Market::Spot, Market::Perp].into_iter().filter(|m| markets.contains(m)) {
             let (h_tx, sub) = (h_tx.clone(), Sub { market, base: base.clone(), quote: "USDT".into() });
             pending += 1;
             agg.expect_history(ex, market);
@@ -148,6 +178,26 @@ async fn main() {
             }
         }
     }
+
+    for &ex in &venues {
+        let Some(s) = agg.series.get(&(Some(ex), Market::Perp)) else { continue };
+        for b in s.bars.iter().rev().take(15).collect::<Vec<_>>().into_iter().rev() {
+            println!("BAR {ex:?} {} {} {} {} {} {} {} {} {}", b.t, b.o, b.h, b.l, b.c, b.vol, b.buy, b.sell, b.cvd);
+        }
+    }
+    // per-venue perp books at exit (relay vs direct: depth and top should agree to the venue's tick of lag)
+    for &ex in &venues {
+        let Some(v) = agg.venues.get(&(ex, Market::Perp)) else { continue };
+        let (b, k) = (v.book.best_bid(), v.book.best_ask());
+        println!("BOOK {ex:?} levels {:?} bid {b:?} ask {k:?}", v.book.depth());
+        if let (Some(b), Some(k)) = (b, k) && b.0 >= k.0 { println!("BOOK {ex:?} CROSSED"); }
+    }
+    if env("T1_RELAY").is_some() {
+        let s = status.lock().unwrap();
+        println!("RELAY state={:?} frames={} bytes={} records={} replayed={} seq_gaps={} server_dropped={} error={:?}",
+            s.state, s.frames, s.bytes, s.records, s.replayed, s.seq_gaps, s.server_dropped, s.error);
+    }
+    println!("DROPPED {}", depth::drops_total());
 
     // sanity checks
     let mut bad = vec![];

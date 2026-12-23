@@ -130,3 +130,4 @@ Proxy = Proxy
 No proxy = Kein Proxy
 Address = Adresse
 Market data, history and trading all go through this. WebSockets need a SOCKS5 proxy: System uses the system SOCKS proxy, Custom takes socks5://host:port. Changing it reconnects. = Marktdaten, Historie und Handel laufen alle hierüber. WebSockets brauchen einen SOCKS5-Proxy: System nutzt den SOCKS-Proxy des Systems, Benutzerdefiniert nimmt socks5://host:port. Eine Änderung verbindet neu.
+Core Server = Core-Server

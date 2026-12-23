@@ -30,7 +30,7 @@ async fn main() {
     demo::set_market(agg.clone(), &base, Default::default());
     // the venue's perp feed through the same hook as the engine's pump; every trade price kept
     let prints: Arc<Mutex<Vec<(i64, f64)>>> = Default::default();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(depth::TX_CAP);
     let _feed = ex::spawn(ex, &Sub { market: Market::Perp, base: base.clone(), quote: "USDT".into() }, tx);
     let (agg_p, prints_p) = (agg.clone(), prints.clone());
     tokio::spawn(async move {

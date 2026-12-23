@@ -75,7 +75,7 @@ pub(super) async fn gate(k: &Keys, method: reqwest::Method, path: &str, query: &
     let sig = sign(&k.secret, method.as_str(), &format!("/api/v4{path}"), query, &body, ts);
     let url = if query.is_empty() { format!("{REST}{path}") } else { format!("{REST}{path}?{query}") };
     ws::check_paused(&url)?;
-    let mut req = ws::http().request(method.clone(), &url).header("KEY", &k.key).header("Timestamp", ts.to_string()).header("SIGN", sig)
+    let mut req = ws::trade_http().request(method.clone(), &url).header("KEY", &k.key).header("Timestamp", ts.to_string()).header("SIGN", sig)
         .header("Accept", "application/json").header("Content-Type", "application/json");
     if method != reqwest::Method::GET { req = req.header("X-Gate-Exptime", (crate::now_ms() + EXPIRE_WRITE_MS).to_string()); }
     if !body.is_empty() { req = req.body(body); }
@@ -349,7 +349,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
             let uid = user_id(&k).await?;
             // fresh timestamp per connection: Gate rejects stale signed subscribes
             let ts = crate::now_ms() / 1000;
-            let mut spec = ws::Spec::new("gate account", WS)
+            let mut spec = ws::Spec::new("gate account", WS).account()
                 .sub(private_sub(&k, "futures.positions", json!([uid, "!all"]), ts))
                 .sub(private_sub(&k, "futures.orders", json!([uid, "!all"]), ts))
                 .sub(private_sub(&k, "futures.balances", json!([uid]), ts))

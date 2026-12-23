@@ -2,17 +2,24 @@
 pub mod agg;
 pub mod alias;
 pub mod db;
+pub mod earn;
 pub mod demo;
 pub mod l3;
 pub mod algo;
 pub mod algoscan;
+pub mod budget;
 pub mod ex;
 pub mod hunter;
 pub mod insure;
 pub mod poly;
 pub mod quant;
+pub mod relay;
+pub mod tunnel;
+pub mod source;
 pub mod risk;
+pub mod signals;
 pub mod route;
+pub mod server_hist;
 pub mod sys;
 pub mod trade;
 pub mod ws;
@@ -78,6 +85,31 @@ pub enum Event {
     Orders { bids: Vec<l3::Resting>, asks: Vec<l3::Resting> },
     /// a trade against the resting order `id` (its maker side)
     OrderFill { id: u64, qty: f64 },
+    /// A29: the venue's own 24 h ticker as its ticker stream pushes it (Binance !miniTicker@arr, Bybit tickers, Bitget
+    /// ticker, Gate futures.tickers, Lighter market_stats, Hyperliquid activeAssetCtx): last trade, the price 24 h ago
+    /// (`open24h`; 0 = not given, Gate gives a change % the connector turns back into it), 24 h high / low, 24 h volume in
+    /// base units and in quote. NaN / 0 where the venue says nothing. Mark / OI stay their own events. The collector
+    /// folds it into its `Tickers` snapshot; `Agg` ignores it (the app's own numbers come from trades).
+    Ticker { last: f64, open24h: f64, high: f64, low: f64, vol: f64, quote_vol: f64 },
+    // ---- relay mode only: the core server's recorded series (A5, A15, A16), never from a connector. A per-minute
+    // record (ts = the minute's open) replaces what the app summed from the relayed stream for that closed minute
+    // (`Agg::on`); the forming minute stays the app's own.
+    /// the server's closed trade-only 1 m bar of the symbol
+    Bar { o: f64, h: f64, l: f64, c: f64, vol: f64, buy: f64 },
+    /// the settled hourly funding rate (HIST backfill; live funding is `Mark.funding`, predicted)
+    FundingSettled { rate: f64 },
+    /// book flow of the minute, summed over the symbol's book updates (`agg::apply_flow`, the app's own formula)
+    Flow { flow: agg::Flow },
+    /// book heatmap column of the minute: mean resting base qty per price bin, `qty[k]` at (lo + k) * bin, native quote
+    Heat { bin: f64, lo: i64, qty: Vec<f32> },
+    /// every liquidation of the minute (columns; `buy` = the liquidation order bought: a short was liquidated)
+    Liqs { ts: Vec<i64>, px: Vec<f64>, qty: Vec<f64>, buy: Vec<bool> },
+    /// an execution algo seen in the symbol's prints / book (ts = detection)
+    Algo(algoscan::AlgoHist),
+    /// per base (A15; `Msg.ex` is a placeholder, `Msg.symbol` the base): option stats of the minute
+    OptStat { iv30: Option<f64>, rr25: Option<f64> },
+    /// per base (A16; `Msg.ex` a placeholder): a fitted-rule signal the server fired
+    Signal { kind: String, severity: u8, dir: i8, title: String, detail: String },
 }
 
 impl Event {
@@ -87,9 +119,14 @@ impl Event {
             Event::Mark { .. } => "mark", Event::OpenInterest { .. } => "oi", Event::Liquidation { .. } => "liq",
             Event::LongShort { .. } => "ls", Event::Greeks { .. } => "greeks", Event::OptionInfo { .. } => "optinfo",
             Event::BorrowRate { .. } => "borrow", Event::Forward { .. } => "forward",
-            Event::Counts { .. } => "counts", Event::Orders { .. } => "orders", Event::OrderFill { .. } => "orderfill",
+            Event::Counts { .. } => "counts", Event::Orders { .. } => "orders", Event::OrderFill { .. } => "orderfill", Event::Ticker { .. } => "ticker",
+            Event::Bar { .. } => "bar", Event::FundingSettled { .. } => "funding", Event::Flow { .. } => "flow", Event::Heat { .. } => "heat",
+            Event::Liqs { .. } => "liqs", Event::Algo(_) => "algo", Event::OptStat { .. } => "opt", Event::Signal { .. } => "signal",
         }
     }
+
+    /// A per-base record of the core server (`Msg.ex` means nothing): never a venue's state.
+    pub fn per_base(&self) -> bool { matches!(self, Event::OptStat { .. } | Event::Signal { .. }) }
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +139,9 @@ pub struct Msg {
     pub ts: i64,
     pub recv: i64,
     pub ev: Event,
+    /// a trade's [buyer, seller] wallet addresses where the venue publishes them (Hyperliquid), boxed: one pointer on
+    /// every other Msg
+    pub by: Option<Box<[[u8; 20]; 2]>>,
 }
 
 /// One historical candle. Sizes in base units.
@@ -129,13 +169,60 @@ pub struct History {
     pub long_short: Vec<(i64, f64)>,
     /// (t, aggressor buy, aggressor sell) in base units, for venues whose candles lack the split
     pub taker: Vec<(i64, f64, f64)>,
+    // ---- the core server's recorded series (relay mode, `server_hist`); venues serve none, so direct mode leaves
+    // them empty and `agg::history_bars_tf` adds nothing
+    /// (minute open, book flow of that minute)
+    #[serde(default)]
+    pub flow: Vec<(i64, agg::Flow)>,
+    /// (minute open, bin, lo, mean resting qty per bin from lo): the book heatmap, native quote
+    #[serde(default)]
+    pub heat: Vec<(i64, f64, i64, Vec<f32>)>,
+    /// (exchange ts, px, qty in base units, buy = a short was liquidated): every liquidation
+    #[serde(default)]
+    pub liq: Vec<(i64, f64, f64, bool)>,
+    /// (ts, predicted hourly funding) as the venue published it, last per minute (the Funding pane's dotted line)
+    #[serde(default)]
+    pub funding_pred: Vec<(i64, f64)>,
+    /// execution algos detected (slicers, icebergs), by detection time
+    #[serde(default)]
+    pub algo: Vec<algoscan::AlgoHist>,
+    /// (minute open, price bin, buy, sell in base units): traded volume per minute and price (A33, the footprint chart)
+    #[serde(default)]
+    pub fp: Vec<(i64, f64, f64, f64)>,
 }
 
 /// subscription; for options only `base` (the underlying) is used
 #[derive(Clone, Debug)]
 pub struct Sub { pub market: Market, pub base: String, pub quote: String }
 
-pub type Tx = tokio::sync::mpsc::UnboundedSender<Msg>;
+pub type Tx = tokio::sync::mpsc::Sender<Msg>;
+/// Capacity of every `Tx` channel (`tokio::sync::mpsc::channel(TX_CAP)`): seconds of backlog at full rate, so a full
+/// queue means a stalled consumer. `Emit` drops into it with `try_send` and counts the drops (`take_drops`).
+/// ponytail: one fixed cap for the app and the server, and a dropped book delta leaves that book stale until the
+/// venue's next snapshot (no resync is forced; the drop is counted and the server marks a gap); per-consumer sizes
+/// and a resync signal if drops show up outside stalls
+pub const TX_CAP: usize = 1 << 16;
+/// Kinds a dropped message may have carried that no venue serves again (the server marks them gap_unfillable).
+pub const DROP_KINDS: &[&str] = &["trade", "bbo", "book", "liq"];
+
+/// Messages a full `Tx` dropped for one (venue, market) since the last `take_drops`, by receive time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drops { pub ex: Exchange, pub market: Market, pub from: i64, pub to: i64, pub n: u64 }
+static DROPS: std::sync::Mutex<Vec<Drops>> = std::sync::Mutex::new(Vec::new());
+static DROPS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_drop(ex: Exchange, market: Market, recv: i64) {
+    DROPS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut d = DROPS.lock().unwrap();
+    match d.iter_mut().find(|d| d.ex == ex && d.market == market) {
+        Some(d) => (d.from, d.to, d.n) = (d.from.min(recv), d.to.max(recv), d.n + 1),
+        None => d.push(Drops { ex, market, from: recv, to: recv, n: 1 }),
+    }
+}
+/// Drains the drops noted since the last call (the server turns each into a `ConnEvent::Gap`).
+pub fn take_drops() -> Vec<Drops> { std::mem::take(&mut *DROPS.lock().unwrap()) }
+/// Every message dropped by a full `Tx` since start (status bar).
+pub fn drops_total() -> u64 { DROPS_TOTAL.load(std::sync::atomic::Ordering::Relaxed) }
 
 pub fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 }
 
@@ -153,31 +240,93 @@ pub fn levels(v: &serde_json::Value) -> Vec<(f64, f64)> {
 #[derive(Clone)]
 pub struct Emit { pub ex: Exchange, pub market: Market, pub tx: Tx }
 impl Emit {
-    pub fn send(&self, symbol: &str, ts: i64, ev: Event) {
-        let recv = now_ms();
-        let _ = self.tx.send(Msg { ex: self.ex, market: self.market, symbol: symbol.into(), ts: if ts > 0 { ts } else { recv }, recv, ev });
+    pub fn send(&self, symbol: &str, ts: i64, ev: Event) { self.push(symbol.into(), ts, ev, None) }
+    /// Same as `send` but clones the symbol's Arc instead of allocating. Used by spawn_all connectors.
+    pub fn send_arc(&self, symbol: &Arc<str>, ts: i64, ev: Event) { self.push(symbol.clone(), ts, ev, None) }
+    /// A trade with its [buyer, seller] wallets (`Msg::by`).
+    pub fn send_by(&self, symbol: &Arc<str>, ts: i64, ev: Event, by: Option<Box<[[u8; 20]; 2]>>) { self.push(symbol.clone(), ts, ev, by) }
+    fn push(&self, symbol: Arc<str>, ts: i64, ev: Event, by: Option<Box<[[u8; 20]; 2]>>) {
+        let recv = ws::recv_ms();
+        let m = Msg { ex: self.ex, market: self.market, symbol, ts: if ts > 0 { ts } else { recv }, recv, ev, by };
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(m)) = self.tx.try_send(m) { note_drop(m.ex, m.market, m.recv) }
     }
 }
 
-/// One side of a book as a sorted array with the best level last: bids by ascending price, asks by descending.
-/// Updates land near the touch, so an insert or a removal moves a few levels at the end and the touch is the last
-/// element. Was a BTreeMap: its node allocations and pointer walks cost more per update, at about twice the bytes per level.
+/// One tradable instrument of a venue-market, from `ex::instruments`.
+#[derive(Clone, Debug)]
+pub struct Instrument {
+    /// venue-native; the same Arc is passed to `send_arc` for every Msg
+    pub symbol: Arc<str>,
+    /// unified (`alias::unified_base`)
+    pub base: String,
+    pub quote: String,
+    /// contracts -> base units (1.0 for spot)
+    pub ct_val: f64,
+    pub funding_hours: Option<u32>,
+    pub listed_ms: Option<i64>,
+}
+
+/// A dated (delivery) future's mark, from `ex::futures` (the core server's term structure, A17).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dated { pub ex: Exchange, pub base: String, pub symbol: String, pub expiry_ms: i64, pub mark: f64 }
+
+/// Connection state of a spawn_all connector, for coverage rows.
+#[derive(Clone, Debug)]
+pub enum ConnEvent {
+    /// subscriptions sent; coverage of these symbols and kinds starts at `recv`
+    Up { name: Arc<str>, symbols: Arc<[Arc<str>]>, kinds: &'static [&'static str], recv: i64 },
+    Down { name: Arc<str>, recv: i64 },
+    /// records of these kinds for these symbols were dropped between from..=to (try_send failed); never for book deltas
+    Gap { name: Arc<str>, symbols: Arc<[Arc<str>]>, kinds: &'static [&'static str], from: i64, to: i64 },
+}
+pub type ConnTx = tokio::sync::mpsc::UnboundedSender<ConnEvent>;
+
+/// Tier-A symbol set, owned by the caller (the server updates it daily); connectors read it when (re)building a connection.
+pub type TierA = Arc<std::sync::RwLock<std::collections::HashSet<Arc<str>>>>;
+
+/// What spawn_all hands back. Dropping it does not stop the tasks (abort them explicitly).
+pub struct Handle {
+    /// hourly additions; the connector appends them to the last connection with capacity, else opens a new paced one
+    pub add: tokio::sync::mpsc::UnboundedSender<Vec<Instrument>>,
+    /// removals (the core server's rebalancing, A22): unsubscribed, dropped from their connection's list, the
+    /// connection's Up re-announced without them. A connector handles a queued removal before a queued addition, so
+    /// remove + add of one symbol re-subscribes it (with the tier A in force then). None: this venue cannot remove yet
+    pub remove: Option<tokio::sync::mpsc::UnboundedSender<Vec<Arc<str>>>>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl Handle {
+    /// No connections (market unsupported, venue not ported yet): additions go nowhere.
+    pub fn empty() -> Self { Handle { add: tokio::sync::mpsc::unbounded_channel().0, remove: None, tasks: vec![] } }
+}
+
+/// One side of a book as a sorted array with the best level last (A37): bids by ascending price, asks by descending.
+/// Updates land near the touch, so an insert or a removal moves a few levels at the end; the touch is the last element
+/// and a band toward the touch is a suffix found by binary search. Was a BTreeMap: its nodes and pointer walks were
+/// most of the core server's flow and book time (apply_flow, near_edges, range: ~10% of its live thread, 2026-11-04),
+/// at about twice the bytes per level.
 #[derive(Default, Clone)]
-struct BookSide<const BID: bool>(Vec<(f64, f64)>);
+pub(crate) struct BookSide<const BID: bool>(Vec<(f64, f64)>);
 
 impl<const BID: bool> BookSide<BID> {
     /// the sort key: ascending toward the best price
     fn key(p: f64) -> f64 { if BID { p } else { -p } }
     fn find(&self, p: f64) -> Result<usize, usize> { self.0.binary_search_by(|l| Self::key(l.0).total_cmp(&Self::key(p))) }
     /// qty > 0 sets the level, else removes it; the qty it had (0 when absent)
-    fn set(&mut self, p: f64, q: f64) -> f64 {
+    pub(crate) fn set(&mut self, p: f64, q: f64) -> f64 {
         match self.find(p) {
             Ok(i) => { let was = self.0[i].1; if q > 0.0 { self.0[i].1 = q } else { self.0.remove(i); } was }
             Err(i) => { if q > 0.0 { self.0.insert(i, (p, q)) } 0.0 }
         }
     }
     fn get(&self, p: f64) -> f64 { self.find(p).map_or(0.0, |i| self.0[i].1) }
-    fn best(&self) -> Option<(f64, f64)> { self.0.last().copied() }
+    pub(crate) fn best(&self) -> Option<(f64, f64)> { self.0.last().copied() }
+    /// the level farthest from the touch
+    pub(crate) fn deepest(&self) -> Option<f64> { self.0.first().map(|l| l.0) }
+    /// the levels at `limit` or better (bids >= limit, asks <= limit), farthest first, the touch last
+    pub(crate) fn within(&self, limit: f64) -> &[(f64, f64)] {
+        let k = Self::key(limit);
+        &self.0[self.0.partition_point(|l| Self::key(l.0).total_cmp(&k).is_lt())..]
+    }
     /// a snapshot: these levels (qty > 0) and no others; best first (what venues send) is copied in one pass
     fn replace(&mut self, lv: &[(f64, f64)]) {
         self.0.clear();
@@ -204,6 +353,8 @@ impl Book {
     pub fn best_bid(&self) -> Option<(f64, f64)> { self.bids.best() }
     pub fn best_ask(&self) -> Option<(f64, f64)> { self.asks.best() }
     pub fn depth(&self) -> (usize, usize) { (self.bids.0.len(), self.asks.0.len()) }
+    /// heap bytes held (capacity, not length)
+    pub fn mem_bytes(&self) -> usize { (self.bids.0.capacity() + self.asks.0.capacity()) * 16 }
     pub fn bids(&self) -> impl Iterator<Item = (f64, f64)> + '_ { self.bids.0.iter().rev().copied() }
     pub fn asks(&self) -> impl Iterator<Item = (f64, f64)> + '_ { self.asks.0.iter().rev().copied() }
 }
@@ -287,7 +438,7 @@ impl History {
     pub fn merge(mut self, newer: History, bars: usize, tf: u32) -> History {
         let step = tf as i64 * 60_000;
         if let (Some(a), Some(b)) = (self.klines.last(), newer.klines.first()) { if b.t > a.t + step { return newer; } }
-        fn m<T: Copy>(a: &mut Vec<T>, b: Vec<T>, t: impl Fn(&T) -> i64) {
+        fn m<T>(a: &mut Vec<T>, b: Vec<T>, t: impl Fn(&T) -> i64) {
             let cut = b.first().map(&t).unwrap_or(i64::MAX);
             a.retain(|x| t(x) < cut);
             a.extend(b);
@@ -297,12 +448,22 @@ impl History {
         m(&mut self.funding, newer.funding, |x| x.0);
         m(&mut self.long_short, newer.long_short, |x| x.0);
         m(&mut self.taker, newer.taker, |x| x.0);
+        m(&mut self.flow, newer.flow, |x| x.0);
+        m(&mut self.heat, newer.heat, |x| x.0);
+        m(&mut self.liq, newer.liq, |x| x.0);
+        m(&mut self.funding_pred, newer.funding_pred, |x| x.0);
+        m(&mut self.algo, newer.algo, |x| x.last);
         self.klines.drain(..self.klines.len().saturating_sub(bars));
         // side series keep one step before the first candle so it starts covered
         let start = self.klines.first().map(|k| k.t - tf as i64 * 60_000 * 8).unwrap_or(i64::MIN);
         let keep = |v: &mut Vec<(i64, f64)>| { let i = v.iter().rposition(|x| x.0 <= start).unwrap_or(0); v.drain(..i); };
         keep(&mut self.oi); keep(&mut self.funding); keep(&mut self.long_short);
         if let Some(i) = self.taker.iter().rposition(|x| x.0 <= start) { self.taker.drain(..i); }
+        self.flow.retain(|x| x.0 >= start);
+        self.heat.retain(|x| x.0 >= start);
+        self.liq.retain(|x| x.0 >= start);
+        self.funding_pred.retain(|x| x.0 >= start);
+        self.algo.retain(|x| x.last >= start);
         self
     }
 }
@@ -313,6 +474,30 @@ pub const TIMEFRAMES: [u32; 5] = [1, 5, 15, 60, 240];
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn send_arc_keeps_the_callers_arc() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TX_CAP);
+        let e = Emit { ex: Exchange::Binance, market: Market::Perp, tx };
+        let sym: Arc<str> = "BTCUSDT".into();
+        e.send_arc(&sym, 0, Event::Forward { px: 1.0 });
+        let m = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&m.symbol, &sym));
+        assert_eq!(m.ts, m.recv);
+        e.send("x", 5, Event::Forward { px: 1.0 });
+        assert_eq!(rx.try_recv().unwrap().ts, 5);
+    }
+
+    #[test]
+    fn push_drops_when_full() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let e = Emit { ex: Exchange::Gate, market: Market::Spot, tx };
+        for ts in [1, 2, 3] { e.send("x", ts, Event::Forward { px: 1.0 }) }
+        let d: Vec<Drops> = take_drops().into_iter().filter(|d| d.ex == Exchange::Gate).collect();
+        assert_eq!(d.len(), 1);
+        assert!(d[0].n == 1 && d[0].from == d[0].to && d[0].market == Market::Spot && drops_total() >= 1);
+        assert!(take_drops().iter().all(|d| d.ex != Exchange::Gate));
+    }
+
     #[test]
     fn continuous_fills_gaps_and_tail() {
         let k = |t: i64, c: f64| Kline { t: t * 60_000, o: c, h: c, l: c, c, vol: 1.0, buy: None };
@@ -392,7 +577,7 @@ mod tests {
     #[test]
     fn history_blob_is_msgpack_and_reads_old_json() {
         let k = |i: i64| Kline { t: 1_767_262_000_000 + i * 60_000, o: 67123.456789, h: 67200.123456, l: 67001.987654, c: 67150.314159, vol: 31.271828, buy: (i % 2 == 0).then_some(12.345678) };
-        let h = History { klines: (0..50).map(k).collect(), oi: vec![(0, 5.0)], funding: vec![(0, 1e-5)], long_short: vec![(0, 1.2)], taker: vec![(0, 1.0, 2.0)] };
+        let h = History { klines: (0..50).map(k).collect(), oi: vec![(0, 5.0)], funding: vec![(0, 1e-5)], long_short: vec![(0, 1.2)], taker: vec![(0, 1.0, 2.0)], ..Default::default() };
         let b = h.encode().unwrap();
         let json = serde_json::to_vec(&h).unwrap();
         assert!(b.len() * 3 < json.len() * 2, "{} vs {}", b.len(), json.len());
@@ -414,6 +599,8 @@ mod tests {
         assert_eq!(b.depth(), (1, 0));
     }
 
+    /// A37: the sorted sides read as the tree did: unsorted snapshots, a repeated price (the last wins), zero sizes,
+    /// removals, exact-price lookups, `within` bounds inclusive on both sides
     #[test]
     fn book_sides_sorted_best_last() {
         let mut b = Book::default();
@@ -426,8 +613,11 @@ mod tests {
         assert_eq!(b.bids().collect::<Vec<_>>(), [(100.0, 1.0), (98.0, 7.0), (97.0, 3.0)]);
         assert_eq!(b.asks().collect::<Vec<_>>(), [(100.5, 9.0), (104.0, 2.0)]);
         assert_eq!((b.qty_at(true, 98.0), b.qty_at(true, 99.0), b.qty_at(false, 104.0)), (7.0, 0.0, 2.0));
+        assert_eq!((b.bids.deepest(), b.asks.deepest()), (Some(97.0), Some(104.0)));
+        assert_eq!(b.bids.within(98.0), &[(98.0, 7.0), (100.0, 1.0)]);
+        assert_eq!(b.asks.within(104.0), &[(104.0, 2.0), (100.5, 9.0)]);
+        assert!(b.bids.within(100.5).is_empty() && b.asks.within(100.0).is_empty());
         assert_eq!(b.bids.set(100.0, 0.0), 1.0);
         assert_eq!(b.best_bid(), Some((98.0, 7.0)));
-        assert_eq!(b.depth(), (2, 2));
     }
 }

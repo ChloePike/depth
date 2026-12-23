@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "ui"]
+members = [".", "ui", "proto"]
 default-members = [".", "ui"]
 
 [package]
@@ -11,17 +11,24 @@ repository = "https://github.com/ChloePike/depth"
 
 [dependencies]
 anyhow = "1.0.104"
+# relay mode credentials (A14: Ed25519); in the tree through rustls already
+aws-lc-rs = "1"
 base64 = "0.23.1"
+bytes = "1"
+# relay mode and server history: the core server's frame, Record and file types
+depth-proto = { path = "proto" }
 flate2 = "1.1.10"
 futures-util = { version = "0.3.34", features = ["sink"] }
+getrandom = "0.3.4"
 hex = "0.4.3"
 hmac = "0.13.0"
 k256 = { version = "0.14.0", features = ["ecdsa"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "brotli", "zstd", "deflate", "socks", "system-proxy"] }
+prost = "0.14"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "gzip", "brotli", "zstd", "deflate", "socks", "system-proxy"] }
 rmp-serde = "1.3.1"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["raw_value"] }
 sha2 = "0.11.0"
 sha3 = "0.12.0"
 tokio = { version = "1.53.2", features = ["full"] }

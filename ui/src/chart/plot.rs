@@ -174,7 +174,11 @@ impl Chart {
             let ms = self.tf * 60_000;
             // the last 30 min of detections; a running iceberg extends to the right edge, a finished one
             // ends at its last fill
-            let (clips, ices) = (a.scan.seen.0.values(), a.scan.seen.1.values());
+            // plus the core server's recorded detections (relay mode: past days, and live ones the app missed);
+            // a key the app's own scan holds draws once, with its points
+            let sc = &a.scan;
+            let clips = sc.seen.0.values().chain(sc.recorded.0.iter().filter(|(k, _)| !sc.seen.0.contains_key(*k)).map(|(_, c)| c));
+            let ices = sc.seen.1.values().chain(sc.recorded.1.iter().filter(|(k, _)| !sc.seen.1.contains_key(*k)).map(|(_, i)| i));
             let live: std::collections::HashSet<String> = a.scan.found.1.iter().map(depth::algoscan::ice_key).collect();
             let k = |e: Exchange| if self.src.is_some() { 1.0 } else { a.usdt(e, smarket) };
             let mine = |e: Exchange, m: Market| m == smarket && self.src.is_none_or(|s| s == e);
@@ -196,6 +200,18 @@ impl Chart {
             }
             for c in clips.filter(|c| mine(c.ex, c.market)) {
                 let col = if c.buy { up() } else { dn() };
+                // a recorded clip has no per-print points: its run, first to last at its last price, with the hover
+                if c.pts.is_empty() {
+                    let (x0, x1, py) = (fr.x(idx_of(&bars, c.first, ms)), fr.x(idx_of(&bars, c.last, ms)).max(fr.x(idx_of(&bars, c.first, ms)) + 8.0), y(c.px * k(c.ex)));
+                    if x1 < main_plot.left() || x0 > main_plot.right() { continue; }
+                    dashed(&clip, x0.max(main_plot.left()), x1, py, col);
+                    let p = pos2(x0, py);
+                    clip.add(egui::Shape::convex_polygon(vec![p + vec2(0.0, -3.5), p + vec2(3.5, 0.0), p + vec2(0.0, 3.5), p + vec2(-3.5, 0.0)], col, Stroke::new(1.0, bg())));
+                    if hp.is_some_and(|h| h.x >= x0 && h.x <= x1 && (h.y - py).abs() <= 4.0) {
+                        tip = Some(format!("{:?} · {}\n{} · {:.0}s · {} {}", c.ex, t(if c.buy { "algo.slicer_buy" } else { "algo.slicer_sell" }), crate::fmt_qty(c.qty), c.period_ms / 1e3, c.count, t("algo.clips")));
+                    }
+                    continue;
+                }
                 for &(ts, px) in &c.pts {
                     let i = idx_of(&bars, ts, ms);
                     if i < i0 as f32 - 0.5 || i > i1 as f32 + 0.5 { continue; }

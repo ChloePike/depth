@@ -87,6 +87,15 @@ pub struct Input<'a> {
     pub base: &'a str,
 }
 
+/// A liquidation cascade needs at least this much in 3 minutes, and this share of what traded in them.
+const LIQ_MIN_USD: f64 = 10_000.0;
+const LIQ_MIN_SHARE: f64 = 0.005;
+
+/// "$1.2M", "$45k", "$820": the unit that keeps the figure readable.
+fn usd(x: f64) -> String {
+    if x >= 1e6 { format!("${:.1}M", x / 1e6) } else if x >= 1e3 { format!("${:.0}k", x / 1e3) } else { format!("${x:.0}") }
+}
+
 /// All rules over one snapshot. The caller applies cooldowns (per `kind`).
 pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
     let mut out = vec![];
@@ -107,9 +116,10 @@ pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
             }
         }
     }
-    // 2. liquidation cascade: last 3 minutes vs up to 4 hours before. History has no liquidations
-    // (all-zero = missing), so the sample starts at the first bar with one: live data only.
-    // Sigma is floored at the sample mean: a mostly-zero sample has MAD 0.
+    // 2. liquidation cascade: last 3 minutes vs up to 4 hours before. Venue history has no liquidations
+    // (all-zero = missing), so the sample starts at the first bar with one (relay mode loads recorded ones).
+    // Sigma is floored at the sample mean: a mostly-zero sample has MAD 0. An absolute floor too: against a
+    // near-empty sample a few hundred dollars scored as a cascade ("$0k liquidated", 2026-11-03).
     let live = p.iter().position(|b| b.liq_long + b.liq_short > 0.0).unwrap_or(p.len());
     if p.len() >= live + 63 {
         let n = p.len();
@@ -119,11 +129,12 @@ pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
         let mean = hist.iter().sum::<f64>() / hist.len().max(1) as f64;
         if let Some((m, sd)) = robust(&hist) {
             let zl = (tot - m) / sd.max(mean).max(1e-12);
-            if zl >= 6.0 && tot > 0.0 {
+            let traded: f64 = p[n - 3..].iter().map(|b| b.vol * b.c).sum();
+            if zl >= 6.0 && tot >= LIQ_MIN_USD.max(traded * LIQ_MIN_SHARE) {
                 let longs = recent.0 >= recent.1;
                 push("liq_cascade", sev(zl), if longs { -1 } else { 1 },
                     format!("{} liquidation cascade", if longs { "Long" } else { "Short" }),
-                    format!("${:.0}k liquidated in 3m (longs ${:.0}k / shorts ${:.0}k)", tot / 1e3, recent.0 / 1e3, recent.1 / 1e3));
+                    format!("{} liquidated in 3m (longs {} / shorts {})", usd(tot), usd(recent.0), usd(recent.1)));
             }
         }
     }
@@ -202,6 +213,17 @@ pub fn detect(i: &Input, now_ms: i64) -> Vec<Signal> {
 /// Keeps the recent signals and drops repeats of a kind inside its cooldown.
 #[derive(Default)]
 pub struct Feed { pub items: std::collections::VecDeque<Signal>, last: std::collections::HashMap<&'static str, (i64, u8)> }
+
+/// A signal kind as a `&'static str` (`Signal.kind`): the server's rule names (relay mode) are a small fixed set, so
+/// each distinct one is leaked once and shared.
+pub fn intern(kind: &str) -> &'static str {
+    static KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
+    let mut g = KINDS.lock().unwrap();
+    match g.iter().find(|k| **k == kind) {
+        Some(k) => k,
+        None => { let k: &'static str = Box::leak(kind.to_string().into_boxed_str()); g.push(k); k }
+    }
+}
 
 impl Feed {
     /// Adds `s` unless the same kind fired within `cooldown_ms` at the same or higher severity.
@@ -293,7 +315,10 @@ mod tests {
         // live hour with sparse liquidations of ~1, then 50 in 3 minutes: cascade
         let mut p: Vec<Bar> = (0..300).map(|i| { let mut b = bar(i, 100.0, 10.0); if i >= 100 && i % 7 == 0 { b.liq_long = 1.0; } b }).collect();
         assert!(!cascade(&p));
+        // 3 x 20 at 100 = $6k: under the $10k floor, however far out of the sample
         for b in &mut p[297..] { b.liq_long = 20.0; }
+        assert!(!cascade(&p));
+        for b in &mut p[297..] { b.liq_long = 200.0; }
         assert!(cascade(&p));
     }
 

@@ -196,7 +196,7 @@ pub async fn binance_cancel_replace(k: &Keys, o: &OpenOrder, px: &str, qty: &str
     let q = q.join("&");
     let url = format!("{}/api/v3/order/cancelReplace?{q}&signature={}", binance_spot(), super::hmac_hex(&k.secret, &q));
     ws::check_paused(&url)?;
-    let r = ws::http().post(&url).header("X-MBX-APIKEY", &k.key).send().await?;
+    let r = ws::trade_http().post(&url).header("X-MBX-APIKEY", &k.key).send().await?;
     let st = r.status();
     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let body = r.text().await?;

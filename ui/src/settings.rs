@@ -4,7 +4,7 @@
 //! `Prefs` persist in settings.json; `apply` pushes them into the palette, zoom and style.
 use super::hotkeys::{self, Act, Rec};
 use super::{kit, l, t, theme::*, tz_label};
-use depth::{route::Policy, trade, ws::ProxyMode, Exchange};
+use depth::{route::Policy, source::Mode, trade, ws::ProxyMode, Exchange};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -36,6 +36,13 @@ pub struct Prefs {
     /// outbound proxy for every connection; `proxy_url` is used in Custom mode
     pub proxy: ProxyMode,
     pub proxy_url: String,
+    /// market data source (`depth::source`): Auto / Relay use the user's own core server (`relay_endpoint`
+    /// wss://host); the credential is in the Keychain only (`depth::relay::CREDENTIAL_ITEM`)
+    pub source: Mode,
+    pub relay_endpoint: String,
+    /// A20: signed trading and account traffic through the core server's encrypted tunnel (the venues see its IP;
+    /// never a direct fallback). Off by default: a key's IP whitelist must name the server first
+    pub trade_tunnel: bool,
     /// keyboard shortcuts (hotkeys::complete fills in actions added later)
     #[serde(deserialize_with = "super::lenient_vec")]
     pub hotkeys: Vec<super::hotkeys::Binding>,
@@ -67,7 +74,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemePref::System, tz_min: None, accent: ORANGE, red_up: false, zoom: 1.0, radius: 4, confirm: true, fees: BTreeMap::new(), hl_flowscan: false, book_tape: true, tray: true, proxy: ProxyMode::None, proxy_url: String::new(), hotkeys: super::hotkeys::defaults(), hot_usdt: 0.0, hot_loan: 0, terminal: false, fill_sound: "depth:bell".into(), risk: Default::default(), demo: false, demo_balance: depth::demo::START_BALANCE, hunter: true, hunter_notify: false, tp_roe: false, sl_roe: false, scripts: true }
+        Prefs { theme: ThemePref::System, tz_min: None, accent: ORANGE, red_up: false, zoom: 1.0, radius: 4, confirm: true, fees: BTreeMap::new(), hl_flowscan: false, book_tape: true, tray: true, proxy: ProxyMode::None, proxy_url: String::new(), source: Mode::Auto, relay_endpoint: String::new(), trade_tunnel: false, hotkeys: super::hotkeys::defaults(), hot_usdt: 0.0, hot_loan: 0, terminal: false, fill_sound: "depth:bell".into(), risk: Default::default(), demo: false, demo_balance: depth::demo::START_BALANCE, hunter: true, hunter_notify: false, tp_roe: false, sl_roe: false, scripts: true }
     }
 }
 
@@ -116,6 +123,12 @@ impl Prefs {
         *FEES.lock().unwrap() = self.fees.clone();
         depth::demo::set_fees(&self.fees);
         depth::ws::set_proxy(self.proxy, &self.proxy_url);
+        let endpoint = self.relay_endpoint.trim();
+        depth::source::set_mode(self.source);
+        depth::relay::set((self.source != Mode::Direct && !endpoint.is_empty()).then(|| depth::relay::Config { endpoint: endpoint.into() }));
+        // A28: Relay mode is "sit beside the server": the tunnel carries every venue connection (market REST, the sockets of
+        // venues the server lacks, trading), so it is on with the mode, not only with the trading switch
+        depth::tunnel::set(((self.trade_tunnel || self.source == Mode::Relay) && !endpoint.is_empty()).then_some(endpoint));
     }
 
     /// Theme, accent, price colors, size and radius are all at their defaults.
@@ -126,7 +139,8 @@ impl Prefs {
 }
 
 /// Sidebar panes (painted monochrome glyphs, design: neutral sidebar).
-const PANES: [&str; 7] = ["General", "Appearance", "Trading", "API Keys", "Hotkeys", "Scripts", "About"];
+/// Indices 0..=4 are what `open_tab` / `Cmd::Settings` callers use (3 = API Keys); Core Server sits before About.
+pub const PANES: [&str; 8] = ["General", "Appearance", "Trading", "API Keys", "Hotkeys", "Core Server", "Scripts", "About"];
 const W: f32 = 800.0;
 const H: f32 = 580.0;
 const SIDE: f32 = 196.0;
@@ -143,9 +157,17 @@ pub struct SettingsView {
     key_err: Option<String>,
     /// venue waiting for the Remove confirmation
     removing: Option<String>,
+    /// A41: the API Keys tab's kind of key: 0 trading, 1 withdrawal (this Mac), 2 Earn (hosted on the core server)
+    key_role: u8,
+    hosted: super::earn::HostedKeys,
     app_icon: Option<egui::TextureHandle>,
     /// custom proxy URL being typed (committed on Enter / focus loss, so streams restart once)
     proxy_url: Option<String>,
+    /// relay endpoint and key id being typed (committed like the proxy URL), the secret being typed (never pre-filled),
+    /// and whether the Keychain has one (asked once per visit of Core Server: it runs `security`)
+    relay_endpoint: Option<String>, relay_secret: String, relay_set: Option<bool>,
+    /// why the last Save of the secret failed (Keychain)
+    relay_err: Option<String>,
     /// hotkey being recorded (the next key press becomes its binding)
     recording: Option<Act>,
     /// the demo account's Reset is waiting for its confirmation
@@ -153,7 +175,7 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn open_tab(&mut self, tab: u8) { self.open = true; self.tab = tab.min(5); self.cache = None; }
+    pub fn open_tab(&mut self, tab: u8) { self.open = true; self.tab = tab.min(PANES.len() as u8 - 1); self.cache = None; self.relay_set = None; }
 
     pub fn show(&mut self, ctx: &egui::Context, st: &Value, call: &mut Call) {
         if !self.open { return; }
@@ -186,7 +208,8 @@ impl SettingsView {
                                 2 => trading(ui, st, call, &mut self.resetting),
                                 3 => self.api_keys(ui, st, call),
                                 4 => self.hotkeys(ui, st, call),
-                                5 => scripts(ui, st, call),
+                                5 => self.core_server(ui, st, call),
+                                6 => scripts(ui, st, call),
                                 _ => self.about(ui),
                             }
                         });
@@ -215,7 +238,7 @@ impl SettingsView {
             let col = if on { fg_strong() } else { lerp(mu(), fg(), hv) };
             pane_icon(&p, egui::Rect::from_center_size(r.left_center() + egui::vec2(18.0, 0.0), egui::vec2(16.0, 16.0)), i, if on { accent() } else { col });
             p.text(r.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, l(title), if on { prop_s(12.5) } else { prop_m(12.5) }, col);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { self.tab = i as u8; self.cache = None; self.close_form(); }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { self.tab = i as u8; self.cache = None; self.relay_set = None; self.close_form(); }
         }
     }
 
@@ -286,6 +309,66 @@ impl SettingsView {
         });
     }
 
+    // ------------------------------------------------------------------ Core Server
+
+    fn core_server(&mut self, ui: &mut Ui, st: &Value, call: &mut Call) {
+        let mut p = prefs(st);
+        let before = p.clone();
+        self.relay(ui, st, &mut p, call);
+        set_prefs(&before, &p, call);
+    }
+
+    /// Core server (relay mode): endpoint in settings, the credential to the Keychain only; the line under
+    /// the rows is this start's relay state.
+    fn relay(&mut self, ui: &mut Ui, st: &Value, p: &mut Prefs, call: &mut Call) {
+        if self.relay_set.is_none() { self.relay_set = Some(call(json!({"op": "relay_credential_status"})).ok().and_then(|v| v["set"].as_bool()).unwrap_or(false)); }
+        let r = &st["relay"];
+        let (state, err) = (r["state"].as_str().unwrap_or("Off"), r["error"].as_str());
+        let (line, col) = if let Some(e) = &self.relay_err { (e.clone(), dn()) } else { match state {
+            "Live" => (format!("{} · {}", l("Streaming from the core server"), r["venues"].as_array().map_or(0, Vec::len)), up()),
+            "Connecting" | "Replaying" => (l("Connecting…").to_string(), WARN),
+            "Failed" => (format!("{}: {}", l("Relay failed, direct mode"), err.unwrap_or("")), dn()),
+            _ if p.source == Mode::Direct => (l("Direct: Depth connects to every venue itself").to_string(), mu()),
+            _ if p.relay_endpoint.is_empty() || self.relay_set == Some(false) => (l("Needs the endpoint and the credential").to_string(), WARN),
+            _ if p.source == Mode::Auto => (l("Auto: every venue direct, a slow or refused one from the core server").to_string(), mu()),
+            _ => (l("Takes effect at the next start").to_string(), mu()),
+        } };
+        // Auto: each venue's source this start, and why
+        let venues: Vec<(String, Color32)> = st["sources"].as_array().map_or(vec![], |v| v.iter().map(|s| {
+            let src = s["src"].as_str().unwrap_or("");
+            let p90 = s["p90_ms"].as_f64().map_or(String::new(), |p| format!(" · p90 {p:.0} ms"));
+            let label = match src { "Relay" => l("Relay"), "Switching" => l("Switching"), _ => l("Direct") };
+            (format!("{}: {label} · {}{p90}", s["ex"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or("")), if src == "Direct" { mu() } else { WARN })
+        }).collect());
+        section(ui, "", l("Auto: direct, a slow or blocked venue moves to the server. Trading through the server leaves from the server's IP (whitelist it on your API keys)."), |ui| {
+            row(ui, l("Data source"), |ui| { seg(ui, &mut p.source, &[(Mode::Auto, l("Auto")), (Mode::Relay, l("Relay")), (Mode::Direct, l("Direct"))]); });
+            row_sep(ui);
+            row(ui, l("Trade through the core server"), |ui| { kit::switch(ui, &mut p.trade_tunnel); });
+            row_sep(ui);
+            let draft = self.relay_endpoint.get_or_insert_with(|| p.relay_endpoint.clone());
+            row(ui, l("Endpoint"), |ui| {
+                let r = ui.add(egui::TextEdit::singleline(draft).hint_text("wss://host").font(mono_m(12.5)).desired_width(220.0).margin(egui::vec2(10.0, 7.0)));
+                if r.lost_focus() { p.relay_endpoint = draft.trim().to_string(); }
+            });
+            row_sep(ui);
+            row(ui, l("Credential"), |ui| {
+                let ok = !self.relay_secret.trim().is_empty();
+                if kit::button(ui, l("Save"), kit::Look::Secondary, kit::H, None, ok).clicked() {
+                    self.relay_err = call(json!({"op": "relay_credential", "credential": std::mem::take(&mut self.relay_secret)})).err();
+                    self.relay_set = None;
+                }
+                let hint = if self.relay_set == Some(true) { l("Saved in the Keychain") } else { l("Paste from key issue") };
+                ui.add(egui::TextEdit::singleline(&mut self.relay_secret).password(true).hint_text(hint).font(mono_m(12.5)).desired_width(220.0).margin(egui::vec2(10.0, 7.0)));
+            });
+            row_sep(ui);
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                ui.label(RichText::new(line).font(prop(12.0)).color(col));
+            });
+            for (v, c) in venues { ui.label(RichText::new(v).font(prop(11.5)).color(c)); }
+        });
+    }
+
     // ------------------------------------------------------------------ Hotkeys
 
     /// Every action with its key: click a key, press the new combination (Escape cancels, Delete
@@ -348,6 +431,24 @@ impl SettingsView {
     /// never shows a stored secret (only the key's last four characters) and clears itself.
     fn api_keys(&mut self, ui: &mut Ui, st: &Value, call: &mut Call) {
         ui.add_space(8.0);
+        // A41: three kinds of key, each with its own permissions; a switch closes any open form
+        ui.horizontal(|ui| {
+            for (i, name) in [l("Trading"), l("Withdrawal"), l("Earn (core server)")].into_iter().enumerate() {
+                if ui.selectable_label(self.key_role == i as u8, name).clicked() && self.key_role != i as u8 {
+                    self.key_role = i as u8;
+                    self.close_form();
+                    self.hosted.reset();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if self.key_role == 2 { self.hosted.show(ui); return }
+        let wd = self.key_role == 1;
+        let callout = if wd {
+            l("Withdrawal keys stay on this Mac and move coins between your venues for Earn, only when you confirm. Read and withdraw permission only, never trading; turn on the venue's withdrawal address whitelist with only your own deposit addresses.")
+        } else {
+            l("Never enable withdrawals on these keys. Trading needs trade permission, transfers need transfer permission. Start with a read-only key.")
+        };
         // the withdrawal warning is the first thing on the page, in a tinted callout
         egui::Frame::new().fill(WARN.gamma_multiply(0.10)).stroke(egui::Stroke::new(1.0, WARN.gamma_multiply(0.35))).corner_radius(kit::rad())
             .inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -356,8 +457,7 @@ impl SettingsView {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                     shield(ui.painter(), r);
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(l("Never enable withdrawals on these keys. Trading needs trade permission, transfers need transfer permission. Start with a read-only key."))
-                        .font(prop_m(12.5)).color(fg())).wrap());
+                    ui.add(egui::Label::new(RichText::new(callout).font(prop_m(12.5)).color(fg())).wrap());
                 });
             });
         footer(ui, l(os("Stored in the macOS Keychain (service \"depth\"), never written to a file.", "Stored in the Windows Credential Manager (target \"depth:<account>\"), never written to a file.",
@@ -367,8 +467,9 @@ impl SettingsView {
             for (i, k) in keys.iter().enumerate() {
                 let Some(name) = k["ex"].as_str() else { continue };
                 let Some(ex) = Exchange::parse(name) else { continue };
+                if wd && k["wd_ok"].as_bool() != Some(true) { continue }
                 if i > 0 { row_sep(ui); }
-                let configured = k["configured"].as_bool() == Some(true);
+                let configured = k[if wd { "wd_configured" } else { "configured" }].as_bool() == Some(true);
                 ui.horizontal(|ui| {
                     ui.set_min_height(46.0);
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -380,7 +481,7 @@ impl SettingsView {
                         if configured {
                             if kit::button(ui, l("Remove"), kit::Look::Danger, kit::H_SM + 2.0, None, true).clicked() { self.removing = Some(name.to_string()); }
                             if kit::button(ui, l("Replace"), kit::Look::Secondary, kit::H_SM + 2.0, None, true).clicked() { self.close_form(); self.edit = Some(name.to_string()); }
-                            if kit::button(ui, l("Test"), kit::Look::Secondary, kit::H_SM + 2.0, None, true).on_hover_text(l("Read-only check: balances and permissions")).clicked() {
+                            if !wd && kit::button(ui, l("Test"), kit::Look::Secondary, kit::H_SM + 2.0, None, true).on_hover_text(l("Read-only check: balances and permissions")).clicked() {
                                 if let Err(e) = call(json!({"op": "test_keys", "ex": name})) { self.key_err = Some(e); }
                             }
                         } else if kit::button(ui, l("Add…"), kit::Look::Secondary, kit::H_SM + 2.0, None, true).clicked() { self.close_form(); self.edit = Some(name.to_string()); }
@@ -391,7 +492,7 @@ impl SettingsView {
                             ui.horizontal(|ui| {
                                 let shown = match ex { Exchange::Okx => "OKX", Exchange::Mexc => "MEXC", _ => name };
                                 ui.label(RichText::new(shown).font(prop_s(12.5)).color(fg_strong()));
-                                if !k["verified"].as_bool().unwrap_or(true) {
+                                if !wd && !k["verified"].as_bool().unwrap_or(true) {
                                     ui.add_space(4.0);
                                     kit::chip(ui, &l("Untested").to_uppercase(), kit::Tone::Warn).on_hover_text(l("Implemented and unit-tested, but not yet run against a live account. Test with a read-only key first, then trade the minimum size."));
                                 }
@@ -402,7 +503,8 @@ impl SettingsView {
                                     ui.label(RichText::new(l("Not configured")).font(prop(11.0)).color(dim()));
                                     return;
                                 }
-                                ui.label(RichText::new(format!("✓ {} ••••{}", l("Configured"), k["tail"].as_str().unwrap_or(""))).font(mono_m(11.0)).color(up()));
+                                ui.label(RichText::new(format!("✓ {} ••••{}", l("Configured"), k[if wd { "wd_tail" } else { "tail" }].as_str().unwrap_or(""))).font(mono_m(11.0)).color(up()));
+                                if wd { return }
                                 if let Some(msg) = k["test"]["msg"].as_str() {
                                     let (txt, col) = if msg == "…" { (l("Testing…").to_string(), mu()) } else { (msg.to_string(), if k["test"]["ok"].as_bool() == Some(true) { up() } else { dn() }) };
                                     ui.label(RichText::new("  ·  ").font(prop(11.0)).color(dim()));
@@ -439,7 +541,8 @@ impl SettingsView {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                 warn_triangle(ui.painter(), r);
-                ui.label(RichText::new(l("Never enable withdrawal permission.")).font(prop_s(12.0)).color(WARN));
+                let w = if self.key_role == 1 { l("Never enable trading permission on a withdrawal key.") } else { l("Never enable withdrawal permission.") };
+                ui.label(RichText::new(w).font(prop_s(12.0)).color(WARN));
             });
             if let Some(e) = &self.key_err { ui.add(egui::Label::new(RichText::new(e).font(prop(11.5)).color(dn())).wrap()); }
             ui.add_space(4.0);
@@ -451,7 +554,8 @@ impl SettingsView {
         });
         if cancel { self.close_form(); }
         if save {
-            let r = call(json!({"op": "save_keys", "ex": name, "key": self.key.trim(), "secret": self.secret.trim(), "extra": self.extra.trim()}));
+            let role = if self.key_role == 1 { "withdraw" } else { "trade" };
+            let r = call(json!({"op": "save_keys", "ex": name, "role": role, "key": self.key.trim(), "secret": self.secret.trim(), "extra": self.extra.trim()}));
             match r {
                 // the engine tests a newly saved key right away ("Testing…" until it answers)
                 Ok(_) => self.close_form(),
@@ -476,7 +580,8 @@ impl SettingsView {
             ui.columns(2, |c| {
                 if kit::button(&mut c[0], l("Cancel"), kit::Look::Secondary, kit::H, Some(f32::INFINITY), true).clicked() { done = true; }
                 if kit::button(&mut c[1], l("Remove"), kit::Look::Fill(dn()), kit::H, Some(f32::INFINITY), true).clicked() {
-                    if let Err(e) = call(json!({"op": "delete_keys", "ex": ex})) { self.key_err = Some(e); }
+                    let role = if self.key_role == 1 { "withdraw" } else { "trade" };
+                    if let Err(e) = call(json!({"op": "delete_keys", "ex": ex, "role": role})) { self.key_err = Some(e); }
                     if self.edit.as_deref() == Some(ex.as_str()) { self.close_form(); }
                     done = true;
                 }
@@ -894,6 +999,13 @@ fn pane_icon(p: &egui::Painter, r: egui::Rect, i: usize, col: Color32) {
             p.line_segment([c + v(-3.5, 2.3), c + v(3.5, 2.3)], s);
         }
         5 => {
+            // server: two stacked units, a status dot each
+            for dy in [-3.6, 3.6] {
+                p.rect_stroke(egui::Rect::from_center_size(c + v(0.0, dy), v(14.0, 6.0)), 1.5, s, egui::StrokeKind::Middle);
+                p.circle_filled(c + v(-3.8, dy), 1.0, col);
+            }
+        }
+        6 => {
             // scripts: </>
             p.line_segment([c + v(-3.0, -4.0), c + v(-7.0, 0.0)], s);
             p.line_segment([c + v(-7.0, 0.0), c + v(-3.0, 4.0)], s);

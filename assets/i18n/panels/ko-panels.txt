@@ -130,3 +130,4 @@ Proxy = 프록시
 No proxy = 프록시 없음
 Address = 주소
 Market data, history and trading all go through this. WebSockets need a SOCKS5 proxy: System uses the system SOCKS proxy, Custom takes socks5://host:port. Changing it reconnects. = 시세, 기록, 거래가 모두 이 경로를 사용합니다. WebSocket에는 SOCKS5 프록시가 필요합니다: 시스템 설정 따름은 시스템 SOCKS 프록시를, 사용자 지정은 socks5://호스트:포트를 사용합니다. 변경하면 다시 연결합니다.
+Core Server = 코어 서버

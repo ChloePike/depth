@@ -1,0 +1,250 @@
+// Depth core server wire and disk format. Records travel varint-length-delimited inside zstd frames
+// (proto/src/frame.rs); the same frame bytes are stored on disk and sent to clients. Request is sent bare,
+// length-delimited. Field numbers are append-only:
+// never renumber or reuse one.
+syntax = "proto3";
+package depth;
+
+// Order matches depth::Exchange::ALL; append only.
+enum Exchange { BINANCE = 0; BYBIT = 1; BITGET = 2; OKX = 3; MEXC = 4; COINBASE = 5; KRAKEN = 6; GATE = 7; HYPERLIQUID = 8; LIGHTER = 9; DERIBIT = 10; BITFINEX = 11; BITSTAMP = 12; }
+enum Market { SPOT = 0; MARGIN = 1; PERP = 2; OPTION = 3; }
+
+message Record {
+  int64 ts = 1;          // exchange time, ms
+  int64 recv = 2;        // local receive time, ms (files and replay are ordered by this)
+  Exchange ex = 3;
+  Market market = 4;
+  string base = 5;       // the subscribed base (BTC), whatever the venue calls it
+  string symbol = 6;     // exchange-native symbol
+  uint32 sym = 7;        // server symbol id (meta.sqlite, never reused); hot records leave base/symbol empty
+  oneof ev {
+    Trade trade = 10;    // side = aggressor
+    Book book = 11;
+    Bbo bbo = 12;
+    Mark mark = 13;
+    Forward forward = 14;
+    OpenInterest oi = 15;
+    Trade liq = 16;      // side = the liquidation order's side (sell = a long was liquidated)
+    LongShort ls = 17;
+    Greeks greeks = 18;
+    OptionInfo optinfo = 19;
+    BorrowRate borrow = 20;
+    Book counts = 21;    // with bid_n / ask_n = resting orders per level
+    Orders orders = 22;
+    OrderFill orderfill = 23;
+    Symbol dict = 24;        // inline dictionary entry ("symbol" would clash with field 6): first in each topic frame that references the id in this epoch
+    Bar bar = 25;            // closed trade-only 1 m bar, ts = bar open
+    ReplayDone replay_done_v2 = 26;  // server -> client: replay sent; live frames at or below each head are dropped
+    Hello hello = 27;        // server -> client, first, in a CONTROL frame
+    Empty replay_done = 30;  // server -> client: requested history sent, live records follow
+    Gap gap = 31;            // server -> client: live frames dropped because the client read too slowly
+    Funding funding = 32;    // settled funding (HIST backfill only; live funding is Mark.funding, predicted)
+    HistoryFile file = 33;   // server -> client, CONTROL: one symbol-day of history (A13), Record.sym = its id
+    Heat heat = 34;          // A15: one minute of a symbol's book heatmap (ts = minute open), slow class
+    LiqBatch liqs = 35;      // A15: one minute of a symbol's liquidations (ts = minute open), slow class
+    Flow flow = 36;          // A15: one minute of a symbol's book flow (ts = minute open), slow class
+    Algo algo = 37;          // A15: an execution algo seen in a symbol's prints / book (ts = detection), slow class
+    OptStat opt = 38;        // A15: one minute of a base's option stats (ts = minute open, Record.base set, sym 0)
+    BaseMin agg = 39;        // A15: one minute of a base's cross-venue composite per market (Record.base, market; sym 0)
+    Signal signal = 40;      // A16: a server signal for a base (Record.base; sym 0), slow class
+    Micro micro = 41;        // A17: one minute of a symbol's microstructure (ts = minute open), slow class
+    Pairs pairs = 42;        // A17: a base's cross-asset stats at a minute (Record.base; sym 0)
+    Term term = 43;          // A17: a base's futures basis / funding term structure at a minute (Record.base; sym 0)
+    Surface surface = 44;    // A17: a base's option IV surface at a minute (Record.base; sym 0)
+    SignalCal cal = 45;      // A19: server -> client, CONTROL: a base's signal calibration (Record.base; sym 0)
+    Resubscribed resub = 46; // A26: server -> client, CONTROL, first after a resubscribe: the topics it added and dropped
+    TickerRow ticker = 47;   // A29: a symbol's 24 h ticker as its venue's ticker stream pushed it (Record.sym); the collector folds
+                             //   it into Tickers and never stores it (bbo class)
+    Tickers tickers = 48;    // A29: server -> client, CONTROL, every DCS_TICKERS_SECS (10): the latest row of every streamed symbol of
+                             //   one venue-market (Record.ex, Record.market; sym 0), the venues' own numbers, nothing recomputed
+    Earn earn = 49;          // A40: server -> client, CONTROL, to a session whose Request asked for it: the latest Earn scan
+    KeyAck key_ack = 50;     // A41: server -> client, CONTROL, on a keys socket: the hosted venues, then one per KeyPut
+  }
+}
+
+// A29: one symbol's market snapshot from its venue's streams: the ticker stream's 24 h fields (last, open24h = the price
+// 24 h ago, high / low, vol in base units, quote_vol) and the latest Mark / OpenInterest the collector saw (funding HOURLY,
+// as Mark.funding; funding_hours = the venue's interval). 0 = the venue's streams carry no such field. ts = the newest
+// update's exchange ms. Rows older than two minutes are left out of a Tickers.
+message TickerRow {
+  uint32 sym = 1; double last = 2; double open24h = 3; double high = 4; double low = 5; double vol = 6; double quote_vol = 7;
+  double mark = 8; double index = 9; double oi = 10; double oi_usd = 11; double funding = 12; int64 next_funding_ms = 13;
+  uint32 funding_hours = 14; int64 ts = 15;
+}
+message Tickers { repeated TickerRow rows = 1; }
+
+// A40: one venue product paying yield on a coin (depth::earn::Offer). Rates are annual fractions; tier i pays tier_rate[i]
+// on the amount up to tier_upto[i] (the last bound infinite). kind: 0 flexible, 1 lending, 2 yield, 3 vault. risky = the
+// principal can move (a vault's PnL, a swap into another token).
+message EarnOffer {
+  Exchange ex = 1; string coin = 2; uint32 kind = 3; string product = 4; repeated double tier_upto = 5; repeated double tier_rate = 6;
+  double min = 7; double max = 8; uint32 redeem_min = 9; bool risky = 10;
+}
+// A40: one network of a coin on a venue (depth::earn::Chain). chain = its group: two venues' networks with the same
+// chain are one chain (learned by earn::Nets from token contracts and names); avoid = in the server's avoid list (TRX).
+// fee NaN = unknown (the server holds no key for that venue).
+message EarnChain {
+  Exchange ex = 1; string coin = 2; string id = 3; double fee = 4; double min = 5; bool wd = 6; bool dep = 7; string contract = 8;
+  double dep_fee = 9; double dep_min = 10; uint32 chain = 11; bool avoid = 12;
+}
+// A41: a venue API key for the server to hold: `sealed` = relay::seal_key(Hello.seal_pub, key) (X25519 + ChaCha20-Poly1305,
+// past Cloudflare's TLS); empty = delete the venue's hosted key.
+message KeyPut { Exchange venue = 1; bytes sealed = 2; }
+// A41: the answer to a KeyPut (venue set) or the keys socket's first message (venue unset): ok, or why the key was refused;
+// perms = what the venue says the key may do; hosted = every venue whose key the server holds for this credential.
+message KeyAck { Exchange venue = 1; bool ok = 2; string error = 3; string perms = 4; repeated Exchange hosted = 5; bool has_venue = 6; }
+// A40: offers every 5 min, networks every 6 h (offers_ms / networks_ms = when each was read); notes = venues that failed.
+message Earn { repeated EarnOffer offers = 1; repeated EarnChain chains = 2; repeated string notes = 3; int64 offers_ms = 4; int64 networks_ms = 5; }
+
+message Empty {}
+message Gap { uint64 dropped = 1; }
+// buyer / seller: the 20-byte wallet addresses of both sides where the venue publishes them (Hyperliquid), else empty
+message Trade { double px = 1; double qty = 2; bool buy = 3; bytes buyer = 4; bytes seller = 5; }
+// Columnar levels. snapshot replaces the book; qty 0 deletes a level.
+message Book {
+  bool snapshot = 1;
+  repeated double bid_px = 2; repeated double bid_qty = 3;
+  repeated double ask_px = 4; repeated double ask_qty = 5;
+  repeated uint32 bid_n = 6;  repeated uint32 ask_n = 7;
+}
+message Bbo { double bid = 1; double bid_qty = 2; double ask = 3; double ask_qty = 4; }
+// funding = HOURLY predicted rate
+message Mark { double mark = 1; optional double index = 2; optional double funding = 3; optional int64 next_funding_ms = 4; }
+message Forward { double px = 1; }
+// HOURLY rate settled at Record.ts
+message Funding { double rate = 1; }
+// one-sided, base units
+message OpenInterest { double oi = 1; optional double oi_usd = 2; }
+enum LsKind { ACCOUNTS = 0; TOP_ACCOUNTS = 1; TOP_POSITIONS = 2; TAKER_VOLUME = 3; }
+message LongShort { LsKind kind = 1; double ratio = 2; optional double long_pct = 3; }
+message Greeks {
+  double mark_iv = 1; optional double bid_iv = 2; optional double ask_iv = 3;
+  double delta = 4; double gamma = 5; double vega = 6; double theta = 7;
+}
+message OptionInfo { string underlying = 1; int64 expiry_ms = 2; double strike = 3; bool call = 4; }
+message BorrowRate { string asset = 1; double apr = 2; }
+message Resting { uint64 id = 1; double px = 2; double qty = 3; double initial = 4; uint64 seq = 5; }
+message Orders { repeated Resting bids = 1; repeated Resting asks = 2; }
+message OrderFill { uint64 id = 1; double qty = 2; }
+
+// One instrument behind a server symbol id.
+message Symbol {
+  uint32 id = 1; Exchange ex = 2; Market market = 3;
+  string symbol = 4;     // exchange-native
+  string base = 5;       // unified
+  string quote = 6;
+  double ct_val = 7;     // contracts -> base units (1 for spot)
+  uint32 funding_hours = 8;
+}
+// Trade-only 1 m bar (no count); CVD = cumulative 2 * buy_vol - vol.
+message Bar { int64 t = 1; double o = 2; double h = 3; double l = 4; double c = 5; double vol = 6; double buy_vol = 7; }
+// The last (epoch, seq) per topic that replay covered.
+message TopicCut { uint32 topic = 1; uint32 epoch = 2; uint32 seq = 3; }
+message ReplayDone { repeated TopicCut cuts = 1; }
+// server -> client, first, as one compressed control frame: protocol version, epoch, the full symbol dictionary.
+// proto 2 = frames + signed Request. resub (A26): this server takes further Requests on the same socket (unsigned,
+// filters only) that replace the subscription; a client of an older server reconnects instead.
+message Hello { uint32 proto = 1; uint32 epoch = 2; repeated Symbol dict = 3; repeated uint32 topics = 4; uint32 dict_id = 5; bool resub = 6;
+  bytes seal_pub = 7;            // A41: the server's X25519 public key: a venue key is sealed to it (relay::seal_key) before KeyPut
+}
+// A26: server -> client, CONTROL, first thing after a resubscribe: `added` topics get their own handoff (frames, then a
+// ReplayDone with their cuts) and the client forgets their seq (one may have been dropped earlier); nothing of a `gone`
+// topic follows; every other subscribed topic runs on, its seq unbroken.
+message Resubscribed { repeated uint32 added = 1; repeated uint32 gone = 2; }
+// client -> server: one series' history (bars: tf_min), from <= ts < to.
+message History { uint32 sym = 1; string kind = 2; uint32 tf_min = 3; int64 from = 4; int64 to = 5; }
+// server -> client before a History answer: artifacts cover ts < through_ts; partial = no artifact yet.
+message SeriesHead { uint32 sym = 1; string kind = 2; int64 through_ts = 3; bool partial = 4; }
+
+// A13: a signed download link of history/<venue>/<market>/<YYYYMMDD>/<symbol>_<id>.dhf (depth_proto::hist: one UTC day
+// of the symbol's series, columnar, zstd); GET it before expires_ms.
+message HistoryFile { int64 day = 1; string url = 2; int64 expires_ms = 3; }
+
+// A15: mean resting base qty per price bin over a minute's 1 s samples (the max until 2026-11-03) of the symbol's book (bids and asks together):
+// qty[k] is the bin starting at (lo + k) * bin, within 2% of mid; bin is fixed per symbol and UTC day.
+message Heat { double bin = 1; int64 lo = 2; repeated float qty = 3; }
+// A15: every liquidation of a minute, columnar; ts exchange ms, side as Trade.buy of `liq` (the liquidation order's side).
+message LiqBatch { repeated int64 ts = 1; repeated double px = 2; repeated double qty = 3; repeated bool buy = 4; }
+
+// A15: depth::agg::Flow summed over a minute's book updates (base units, within the book band of the mid).
+message Flow { double add_bid = 1; double add_ask = 2; double rm_bid = 3; double rm_ask = 4; double ofi = 5; }
+// A15: depth::algoscan's findings. clip: a slicer's repeated size (qty each, count prints, period_ms apart);
+// iceberg (clip false): a level that traded `qty` while never showing more than `shown_max`.
+message Algo { bool clip = 1; bool buy = 2; double px = 3; double qty = 4; uint32 count = 5; double period_ms = 6;
+  double shown_max = 7; int64 first = 8; int64 last = 9; }
+// A15: depth::agg::OptStat of a base (option chains of the venues that list them).
+message OptStat { optional double iv30 = 1; optional double rr25 = 2; }
+// A15: a base's cross-venue minute (one market): px = volume-weighted composite close, sizes in base units, oi
+// one-sided summed, funding OI-weighted hourly (perp), liq by the liquidation order's side, basis vs spot composite.
+message BaseMin { double px = 1; double vol = 2; double buy_vol = 3; double oi = 4; optional double funding = 5;
+  double liq_buy = 6; double liq_sell = 7; uint32 venues = 8; optional double basis_bps = 9; }
+// A16: a signal; precision = measured share of past firings whose move over horizon_ms went the signal's way
+// (dir), n = those firings; only rules that pass their bar are emitted.
+message Signal { string kind = 1; uint32 severity = 2; sint32 dir = 3; double score = 4; double precision = 5;
+  uint32 n = 6; int64 horizon_ms = 7; string title = 8; string detail = 9; }
+
+// A17: a symbol's minute of microstructure. Spread in bp of mid (time-weighted mean over 1 s samples, and max);
+// resting base qty within 10 / 50 bp of mid per side (mean of samples); slope = qty-weighted mean distance of that
+// depth from mid (bp); trades = taker prints, size quantiles in base units; cancel = book_flow removals not explained
+// by trades at those prices, per side (base units).
+message Micro { double spread_bps = 1; double spread_max_bps = 2; double bid10 = 3; double ask10 = 4; double bid50 = 5;
+  double ask50 = 6; double slope_bid = 7; double slope_ask = 8; uint32 trades = 9; double q50 = 10; double q90 = 11;
+  double q99 = 12; double cancel_bid = 13; double cancel_ask = 14; }
+// A17: incremental stats of 1 m returns against other bases (EWMA, A11): beta of this base on `other`, correlation,
+// co_crash = share of `other`'s worst 1% minutes in which this base also fell beyond its own 5% quantile.
+message PairStat { string other = 1; double beta = 2; double corr = 3; double co_crash = 4; uint32 n = 5; }
+message Pairs { repeated PairStat stats = 1; }
+// A17: dated futures and perps of a base: basis of each contract's mark vs the spot composite (bp, and annualized
+// to expiry), and each venue's predicted hourly funding.
+message TermPoint { Exchange ex = 1; string symbol = 2; int64 expiry_ms = 3; double basis_bps = 4; double apr = 5; }
+message FundingPoint { Exchange ex = 1; double hourly = 2; }
+message Term { repeated TermPoint futures = 1; repeated FundingPoint funding = 2; }
+// A17: option IV by expiry and delta (calls positive, puts negative delta), mark IV; plus the minute's large option
+// trades (premium >= DCS_OPTION_BLOCK_USD).
+message SurfacePoint { Exchange ex = 1; int64 expiry_ms = 2; double delta = 3; double strike = 4; double iv = 5; }
+message OptionPrint { Exchange ex = 1; string symbol = 2; int64 ts = 3; double px = 4; double qty = 5; bool buy = 6; double iv = 7; double premium_usd = 8; }
+message Surface { repeated SurfacePoint points = 1; repeated OptionPrint prints = 2; }
+
+// A19: depth::signals::Calibration::encode of a base (rule fits + warm baselines), so the client's engine fires from
+// its first minutes; the fitted table itself stays on the server.
+message SignalCal { bytes data = 1; }
+
+// A14: a user key certificate, made by `key issue` and signed by the operator's root key (Ed25519). The user holds
+// the matching private key; the server keeps only the root public key and a revocation list.
+message Cert { string key_id = 1; string user = 2; bytes pubkey = 3; int64 issued_ms = 4; int64 expires_ms = 5; }
+
+// The first message a client sends after connecting, signed (A14: sig = Ed25519(user key, "<key_id>\n<ts_ms>\n<hex(nonce)>"),
+// ts_ms within 30 s of the server clock, nonce used once). Empty filters match everything. A26: on a market-data socket
+// whose Hello has resub, every later binary message is another Request, unsigned (the socket is the trust boundary), only
+// exchanges / markets / bases / kinds / topics / from_ms / live read: it replaces the subscription (at most 10 a second).
+message Request {
+  reserved 1;                  // was the shared bearer token (until 2c)
+  repeated Exchange exchanges = 2;
+  repeated Market markets = 3;
+  repeated string bases = 4;
+  repeated string kinds = 5;   // Record.ev field names: trade, book, mark, ...
+  optional int64 from_ms = 6;  // replay stored records with from_ms <= recv < to_ms
+  optional int64 to_ms = 7;    // absent = up to now
+  bool live = 8;               // then stream live frames (the server collects the full market of its venues)
+  string key_id = 9;
+  int64 ts_ms = 10;
+  bytes nonce = 11;            // 16 random bytes
+  bytes sig = 12;
+  repeated uint32 topics = 13; // design 5.2; wins over the filters above; filters select whole topics (kinds = classes)
+  optional int64 files_from_ms = 14;  // A13: HistoryFile links of the filters' symbols for the UTC days starting in
+  optional int64 files_to_ms = 15;    //   [files_from_ms, files_to_ms), sent after Hello (only built days)
+  bytes cert = 16;             // A14: Cert, encoded; sig is then Ed25519(user key, "<key_id>\n<ts_ms>\n<hex(nonce)>")
+  bytes cert_sig = 17;         // A14: Ed25519(root key, cert)
+  string tunnel = 18;          // A20: "host:443" of a venue: this session is a byte tunnel there (the client's own TLS
+                               //   runs inside it; the server answers one empty binary message once connected)
+  bool tunnel_mux = 19;        // A20 mux: this session carries many tunnel streams. The server answers one empty binary
+                               //   message once authenticated; then every binary message is [stream id: u32 BE][kind: u8]
+                               //   [payload]: kind 0 OPEN (payload "host:443", client -> server, ids chosen by the client,
+                               //   never reused), 1 OK (server, the venue is dialed), 2 ERR (server, payload the reason;
+                               //   the stream is gone), 3 DATA (both ways, raw bytes), 4 CLOSE (both ways, the stream is
+                               //   gone). A malformed message closes the WebSocket; a refused stream closes only itself.
+  bool earn = 20;              // A40: send this session the CONTROL Earn snapshots (one session of a client asks)
+  bool keys = 21;              // A41: a keys socket: Hello (seal_pub), KeyAck (hosted), then each later binary message is an
+                               //   unsigned Request carrying one key_put, answered by a KeyAck; closed after 60 s idle
+  KeyPut key_put = 22;
+}

@@ -44,9 +44,9 @@ pub(super) async fn call(k: &Keys, post: bool, path: &str, params: &[(&str, Stri
     let url = format!("{}/derivatives{path}", host());
     ws::check_paused(&url)?;
     let req = if post {
-        ws::http().post(&url).header("Content-Type", "application/x-www-form-urlencoded").body(body.clone())
+        ws::trade_http().post(&url).header("Content-Type", "application/x-www-form-urlencoded").body(body.clone())
     } else {
-        ws::http().get(&url)
+        ws::trade_http().get(&url)
     };
     let r = req.header("APIKey", &k.key).header("Nonce", &nonce).header("Authent", sign(&k.secret, &format!("{body}{nonce}{path}"))?).send().await?;
     let st = r.status().as_u16();
@@ -242,7 +242,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
         let mut auth_failed = false;
         let hb = json!({"event": "subscribe", "feed": "heartbeat"}).to_string();
         let k2 = k.clone();
-        let spec = ws::Spec::new("kraken account", ws_url())
+        let spec = ws::Spec::new("kraken account", ws_url()).account()
             .sub(json!({"event": "challenge", "api_key": k.key}).to_string())
             .sub(hb.clone())
             .on_login(move |reply| login_subs(&k2, reply))

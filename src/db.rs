@@ -55,6 +55,25 @@ pub fn hist_get(key: &str) -> Option<Vec<u8>> {
     db()?.query_row("SELECT body FROM hist WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
 }
 
+/// `hist_get` of a row written at `since` (ms) or later.
+pub fn hist_get_since(key: &str, since: i64) -> Option<Vec<u8>> {
+    db()?.query_row("SELECT body FROM hist WHERE key = ?1 AND updated >= ?2", params![key, since], |r| r.get(0)).optional().ok().flatten()
+}
+
+/// Drops the rows whose key starts with `prefix` written before `before` (ms).
+pub fn hist_drop_before(prefix: &str, before: i64) {
+    if let Some(c) = db() { let _ = c.execute("DELETE FROM hist WHERE key LIKE ?1 || '%' AND updated < ?2", params![prefix, before]); }
+}
+
+/// Drops `base`'s server-history rows of other days and older cache versions: one day's copy per base stays
+/// (the rows were per base x venue-market x day, kept ~30 days: GBs for a user who opens many coins).
+pub fn hist_keep_today(prefix: &str, base: &str, today: &str) {
+    if let Some(c) = db() {
+        let _ = c.execute("DELETE FROM hist WHERE key LIKE 'srv%:' || ?2 || ':%' AND NOT (key LIKE ?1 || ':' || ?2 || ':%' AND key LIKE '%:' || ?3)",
+            params![prefix, base, today]);
+    }
+}
+
 pub fn hist_put(key: &str, body: &[u8]) {
     if let Some(c) = db() {
         let _ = c.execute("INSERT OR REPLACE INTO hist (key, body, updated) VALUES (?1, ?2, ?3)", params![key, body, crate::now_ms()]);

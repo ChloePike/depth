@@ -58,7 +58,7 @@ pub(super) async fn binance_at(k: &Keys, base: &str, method: reqwest::Method, pa
     let q = q.join("&");
     let url = format!("{base}{path}?{q}&signature={}", hmac_hex(&k.secret, &q));
     ws::check_paused(&url)?;
-    let r = ws::http().request(method, &url).header("X-MBX-APIKEY", &k.key).send().await?;
+    let r = ws::trade_http().request(method, &url).header("X-MBX-APIKEY", &k.key).send().await?;
     let st = r.status();
     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let body = r.text().await?;
@@ -339,7 +339,7 @@ pub(super) async fn listen_key(k: &Keys, pm: bool, method: reqwest::Method) -> R
     super::no_demo(k)?;
     let url = if pm { format!("{}/papi/v1/listenKey", papi_url()) } else { format!("{}/fapi/v1/listenKey", binance_url()) };
     ws::check_paused(&url)?;
-    let r = ws::http().request(method, &url).header("X-MBX-APIKEY", &k.key).send().await?;
+    let r = ws::trade_http().request(method, &url).header("X-MBX-APIKEY", &k.key).send().await?;
     let st = r.status().as_u16();
     let body = r.text().await?;
     ws::note_limit(&url, st, None, &body);
@@ -378,7 +378,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
                     if let Err(e) = listen_key(&k2, pm, reqwest::Method::PUT).await { eprintln!("[binance account] keepalive: {e:#}"); }
                 }
             };
-            let spec = ws::Spec { idle: std::time::Duration::from_secs(3600), ..ws::Spec::new("binance account", url) };
+            let spec = ws::Spec { idle: std::time::Duration::from_secs(3600), ..ws::Spec::new("binance account", url).account() };
             let session = ws::once(&spec, |f| {
                 let ws::Frame::Text(s) = f else { return true };
                 let Ok(v) = serde_json::from_str::<Value>(s) else { return true };
@@ -488,7 +488,7 @@ pub async fn history(k: &Keys, symbols: &[String], side: impl Fn(&Value) -> Side
     for l in &ledger { if !syms.contains(&l.symbol) { syms.push(l.symbol.clone()); } }
     // ponytail: 12 symbols x (allOrders + userTrades), weight 5 each; page more if a week touches more symbols
     syms.truncate(12);
-    // every symbol's two requests at once (they ran one after another: ~0.5 s each)
+    // every symbol's two requests at once (they ran one after another: ~0.5 s each through the tunnel)
     let side = &side;
     let got = futures_util::future::join_all(syms.iter().map(|sym| async move {
         let q = [("symbol", sym.clone()), ("limit", "200".to_string())];
@@ -653,7 +653,7 @@ pub async fn transfer(k: &Keys, from: &str, to: &str, coin: &str, amt: String, p
     Ok(())
 }
 
-fn sapi_url() -> &'static str { "https://api.binance.com" }
+pub(super) fn sapi_url() -> &'static str { "https://api.binance.com" }
 
 /// Spot last prices in USDT per asset from Binance (weight 4).
 async fn binance_usd_prices() -> Result<std::collections::HashMap<String, f64>> {

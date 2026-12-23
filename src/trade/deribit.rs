@@ -34,7 +34,7 @@ async fn deribit(k: Option<&Keys>, method: &str, params: &[(&str, String)]) -> R
     let uri = uri(method, params)?;
     let url = format!("{}{uri}", url());
     ws::check_paused(&url)?;
-    let mut req = ws::http().get(&url);
+    let mut req = ws::trade_http().get(&url);
     if let Some(k) = k {
         let (ts, nonce) = (crate::now_ms(), nonce());
         let sig = sign(&k.secret, ts, &nonce, &format!("GET\n{uri}\n\n"));
@@ -308,7 +308,7 @@ pub async fn stream(k: Keys, tx: AccTx) {
     let ex = Exchange::Deribit;
     loop {
         // signed fresh for every connection (the venue accepts a timestamp for 60 s)
-        let spec = ws::Spec::new("deribit account", ws_url()).sub(auth_msg(&k, crate::now_ms(), &nonce())).on_login(after_auth)
+        let spec = ws::Spec::new("deribit account", ws_url()).account().sub(auth_msg(&k, crate::now_ms(), &nonce())).on_login(after_auth)
             .ping(std::time::Duration::from_secs(20), r#"{"jsonrpc":"2.0","id":0,"method":"public/test"}"#);
         let (mut s, mut wait) = (Session::default(), 2);
         let r = ws::once(&spec, |f| {

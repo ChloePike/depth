@@ -74,12 +74,13 @@ async fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let base = a.first().map(|s| s.to_uppercase()).unwrap_or("BTC".into());
     let minutes: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(depth::TX_CAP);
     let sub = Sub { market: Market::Perp, base: base.clone(), quote: "USDT".into() };
     let mut tasks = vec![];
     for ex in Exchange::ALL { tasks.extend(ex::spawn(ex, &sub, tx.clone())); }
     tasks.push(ex::lighter::spawn_l3(&sub, tx.clone()));
-    tasks.push(ex::hyperliquid::spawn_l3(&sub, tx.clone()));
+    let (_l3, l3_rx) = tokio::sync::watch::channel((base.clone(), tx.clone()));
+    tasks.push(ex::hyperliquid::spawn_l3(l3_rx));
     let mut agg = Agg::default();
     let mut det: [Det; 3] = Default::default();
     let mut touches: Vec<Touch> = vec![];

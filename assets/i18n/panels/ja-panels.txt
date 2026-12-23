@@ -130,3 +130,5 @@ Proxy = プロキシ
 No proxy = プロキシなし
 Address = アドレス
 Market data, history and trading all go through this. WebSockets need a SOCKS5 proxy: System uses the system SOCKS proxy, Custom takes socks5://host:port. Changing it reconnects. = 相場、履歴、取引はすべてここを経由します。WebSocket には SOCKS5 プロキシが必要です：「システムに合わせる」はシステムの SOCKS プロキシ、「カスタム」は socks5://ホスト:ポート を使います。変更すると再接続します。
+Core Server = コアサーバー
+Auto: direct, a slow or blocked venue moves to the server. Trading through the server leaves from the server's IP (whitelist it on your API keys). = Auto：直結、遅い・拒否された取引所はサーバーへ。サーバー経由の取引は サーバーの IP から出ます（API キーのホワイトリストに追加）。

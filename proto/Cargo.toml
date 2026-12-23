@@ -1,0 +1,15 @@
+[package]
+name = "depth-proto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+crc32c = "0.6"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+zstd = { version = "0.14", default-features = false }
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"

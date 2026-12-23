@@ -19,6 +19,7 @@ mod command;
 mod kbd;
 mod tray;
 mod native;
+mod earn;
 mod hunter;
 mod script;
 
@@ -363,7 +364,7 @@ pub struct App {
     pub(crate) layout: String,
     cell: usize,
     others: Vec<(usize, chart::Chart)>,
-    /// the feeds of the symbols other cells pin (`chart::Chart::sym`), by base; the cell whose pair the
+    /// The feeds of the symbols other cells pin (`chart::Chart::sym`), by base; the cell whose pair the
     /// picker is choosing (None: the active symbol)
     feeds: HashMap<String, engine::CellFeed>,
     pick_cell: Option<usize>,
@@ -382,6 +383,9 @@ pub struct App {
     venue_toggle: Option<(Exchange, bool)>,
     /// every listed coin's logo queued once the ticker list is known (theme::preload_coins)
     coins_preloaded: bool,
+    /// the tickers over the venues switched on, rebuilt at most once a second (cloning thousands per frame was a
+    /// visible share of the frame)
+    tickers_on: Option<(Instant, Vec<engine::Ticker>)>,
     /// order panel shown (Perp; Cmd-Opt-I or the header button), persisted
     order_panel: bool,
     /// header price flash; the book column's Venues / Quant pages
@@ -390,6 +394,8 @@ pub struct App {
     account: account::AccountPanel,
     /// the Hunter page (title bar pill after the markets) and its rules, persisted
     hunter: hunter::HunterView,
+    /// the Earn page (pill after Hunter, A40), not persisted
+    earn: earn::EarnView,
 }
 
 /// Cell rects of a chart layout: "2" side by side, "2v" stacked, "3" one left and two right,
@@ -457,8 +463,9 @@ impl App {
         eng.start_account(&cc.egui_ctx);
         eng.off = st.off.unwrap_or_default().into_iter().collect();
         if eng.off.len() >= Exchange::ALL.len() { eng.off.clear(); }
-        // the scanner first, so the picker's Binance stream rides on its connection from the start
-        eng.set_hunter(prefs.hunter, &cc.egui_ctx);
+        // the scanner only once its page was opened (its whole-market lists are megabytes through the relay's tunnel);
+        // then it keeps running for the alerts
+        eng.set_hunter(prefs.hunter && st.hunter.as_ref().is_some_and(|h| h.open), &cc.egui_ctx);
         let mut hunter = st.hunter.unwrap_or_default();
         hunter.preset_once();
         hunter.open |=env("T1_MODE").as_deref() == Some("hunter");
@@ -483,8 +490,8 @@ impl App {
             shot_sent: false, demo_seeded: false, started: Instant::now(), last_frame: Instant::now(),
             route: st.route.clone().unwrap_or_default(), pending_base: None, pending_mode: None, pending_restart: false,
             layout, cell: st.cell.unwrap_or(0), others: st.charts.unwrap_or_default(), fills_key: Default::default(), log_seen: now_ms(), fill_seen: 0,
-            st: (Default::default(), Instant::now(), true), order: Default::default(), hot_trade: vec![], venue_toggle: None, coins_preloaded: false, order_panel: st.order_panel.unwrap_or(true), top: Default::default(), venue_pages: Default::default(),
-            account: Default::default(), hunter, feeds: HashMap::new(), pick_cell: None,
+            st: (Default::default(), Instant::now(), true), order: Default::default(), hot_trade: vec![], venue_toggle: None, coins_preloaded: false, tickers_on: None, order_panel: st.order_panel.unwrap_or(true), top: Default::default(), venue_pages: Default::default(),
+            account: Default::default(), hunter, earn: Default::default(), feeds: HashMap::new(), pick_cell: None,
         };
         // T1_CELLS=ETH,SOL,...: the other cells' symbols in slot order (screenshots)
         if let Some(c) = env("T1_CELLS") {
@@ -511,15 +518,19 @@ impl App {
             // macOS: traffic lights on the left; Windows / Linux get their buttons on the right
             if cfg!(target_os = "macos") { window_buttons(ui, maximized); }
             // over the venues switched on: a pair listed only on venues switched off is hidden
-            let tickers: Vec<_> = self.eng.tickers.lock().unwrap().iter().filter_map(|t| t.clone().on(&self.eng.off)).collect();
+            if self.tickers_on.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(1)) {
+                let v = self.eng.tickers.lock().unwrap().iter().filter_map(|t| t.clone().on(&self.eng.off)).collect();
+                self.tickers_on = Some((Instant::now(), v));
+            }
+            let tickers = std::mem::take(&mut self.tickers_on.as_mut().unwrap().1);
             if !self.coins_preloaded && !tickers.is_empty() {
                 let mut by_vol: Vec<_> = tickers.iter().map(|t| (t.quote_vol, t.base.clone())).collect();
                 by_vol.sort_by(|a, b| b.0.total_cmp(&a.0));
                 theme::preload_coins(ui.ctx(), by_vol.into_iter().map(|(_, b)| b));
                 self.coins_preloaded = true;
             }
-            // the Hunter page is about every coin: no coin picker and no headline price there
-            let hunting = self.hunter.open;
+            // the Hunter and Earn pages are about every coin: no coin picker and no headline price there
+            let hunting = self.hunter.open || self.earn.open;
             if !hunting {
                 // a cell's pair button opened it: the pick goes to that cell
                 let cell = self.pick_cell.and_then(|k| self.others.iter().find(|o| o.0 == k)).map(|o| o.1.sym.clone()).filter(|s| !s.is_empty());
@@ -531,11 +542,13 @@ impl App {
                 }
                 if !self.picker.open { self.pick_cell = None; }
             }
+            if let Some(c) = self.tickers_on.as_mut() { c.1 = tickers; }
             // the markets, then the Hunter page (not a market: the chart keeps its market under it)
-            let names: Vec<&str> = MODES.iter().map(|(_, k)| t(k)).chain([t("mode.hunter")]).collect();
-            let sel = if self.hunter.open { MODES.len() } else { MODES.iter().position(|(m, _)| *m == self.mode).unwrap_or(0) };
+            let names: Vec<&str> = MODES.iter().map(|(_, k)| t(k)).chain([t("mode.hunter"), l("Earn")]).collect();
+            let sel = if self.earn.open { MODES.len() + 1 } else if self.hunter.open { MODES.len() } else { MODES.iter().position(|(m, _)| *m == self.mode).unwrap_or(0) };
             match top::pills(ui, "modes", &names, sel, 26.0, 13.0) {
-                Some(i) if i == MODES.len() => self.hunter.open = true,
+                Some(i) if i == MODES.len() => { self.hunter.open = true; self.earn.close(); }
+                Some(i) if i == MODES.len() + 1 => { self.earn.open = true; self.hunter.open = false; }
                 Some(i) => *new_mode = Some(MODES[i].0),
                 None => {}
             }
@@ -571,7 +584,7 @@ impl App {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                if self.hunter.open { self.hunter.stats(ui, &self.eng.hunt, &self.eng.off); } else { top::TopBar::stats(ui, st, self.mode); }
+                if self.hunter.open { self.hunter.stats(ui, &self.eng.hunt, &self.eng.off); } else if !self.earn.open { top::TopBar::stats(ui, st, self.mode); }
             }));
         ui.add_space(6.0);
         let w = ui.ctx().content_rect().x_range();
@@ -869,6 +882,14 @@ impl App {
                 ui.label(txt(format!("{} {h}", t("status.history")), if stats.hist_pending == 0 { mu() } else { WARN }));
                 let bl = stats.backlog;
                 ui.label(txt(format!("{} {bl}", t("status.backlog")), if bl > 10_000 { dn() } else if bl > 1_000 { WARN } else { mu() }));
+                if stats.dropped > 0 { ui.label(txt(format!("{} {}", t("status.dropped"), stats.dropped), dn())).on_hover_text(t("status.dropped_tip")); }
+                let (rs, err) = { let r = self.eng.relay.lock().unwrap(); (r.state, r.error.clone()) };
+                use depth::relay::State;
+                if rs != State::Off {
+                    let (k, col) = match rs { State::Live => ("status.relay_live", up()), State::Failed => ("status.relay_failed", dn()), _ => ("status.relay_connecting", WARN) };
+                    let r = ui.label(txt(format!("{} {}", t("status.relay"), t(k)), col));
+                    if let Some(e) = err { r.on_hover_text(e); }
+                }
                 if let Some(mb) = stats.rss_mb {
                     ui.label(txt(format!("{} {mb} MB", t("status.mem")), if mb > 1500 { dn() } else if mb > 800 { WARN } else { mu() }));
                 }
@@ -1067,15 +1088,15 @@ impl App {
         }
     }
 
-    /// One feed per symbol a visible cell pins (none in a one-chart layout); a feed whose symbol left the layout, or
-    /// that runs another market than the mode's, closes.
+    /// One feed per symbol a visible cell pins (none in a one-chart layout); a feed whose symbol left the layout,
+    /// or that started under another source or venue set, closes.
     fn cell_feeds(&mut self, n: usize, ctx: &egui::Context) {
         let base = &self.eng.base;
         let want: Vec<(String, i64)> = if n < 2 { vec![] } else {
             self.others.iter().filter(|o| o.0 < n && !o.1.sym.is_empty() && o.1.sym != *base).map(|o| (o.1.sym.clone(), o.1.tf)).collect()
         };
-        let market = cell_market(self.mode);
-        self.feeds.retain(|b, f| want.iter().any(|w| w.0 == *b) && f.market == market);
+        let (relay, venues, market) = (engine::cell_relay(), self.eng.venues(), cell_market(self.mode));
+        self.feeds.retain(|b, f| want.iter().any(|w| w.0 == *b) && f.relay == relay && f.market == market && (!relay || f.venues == venues));
         for (b, tf) in want {
             let f = self.feeds.entry(b.clone()).or_insert_with(|| self.eng.cell_feed(&b, market, ctx));
             f.ensure_tf(chart::native_tf(tf) as u32, ctx);
@@ -1088,7 +1109,7 @@ impl App {
                 let a = f.agg.lock().unwrap();
                 let bars = a.series.get(&(None, f.market)).map(|s| (s.bars.len(), s.bars.back().map(|x| x.c), s.bars.front().map(|x| x.t)));
                 let venues: Vec<_> = a.venues.keys().map(|(e, _)| *e).collect();
-                eprintln!("[cell] {b} {:?} {:?} bars {bars:?} venues {venues:?} tfs {:?}", f.market, f.caption(&a), a.tf.keys().collect::<Vec<_>>());
+                eprintln!("[cell] {b} {:?} relay {} {:?} bars {bars:?} venues {venues:?} tfs {:?}", f.market, f.relay, f.caption(&a), a.tf.keys().collect::<Vec<_>>());
             }
         }
     }
@@ -1158,9 +1179,10 @@ impl App {
                         let mut fa = f.agg.lock().unwrap();
                         if let Some(u) = usdt { fa.set_fx("USDT", u); }
                         c.show(&mut child, &fa, f.market, &sym);
-                        f.caption(&fa)
+                        // Option mode: the cell shows the perp
+                        f.caption(&fa).or((self.mode == Market::Option).then_some("Perp"))
                     };
-                    {
+                    if let Some(cap) = cap {
                         let p = ui.painter().with_clip_rect(*r);
                         let g = p.layout_no_wrap(l(cap).to_string(), prop(11.0), mu());
                         // inside the plot corner, clear of the price and time axes
@@ -1197,10 +1219,10 @@ impl App {
         let ctx = ui.ctx().clone();
         // live data does not request repaints itself: this timer is the chart / book refresh rate.
         // 30 Hz while focused (10 Hz read as a stuttering, late candle), 10 Hz in the background.
-        // The Hunter page shows no chart or book: once a second (its clock), the scanner repaints on new rows
-        let hunting = self.hunter.open;
+        // The Hunter and Earn pages show no chart or book: once a second (its clock), the scanners repaint on new rows
+        let hunting = self.hunter.open || self.earn.open;
         ctx.request_repaint_after(Duration::from_millis(if hunting { 1000 } else if focused { 33 } else { 100 }));
-        let scan = self.prefs.hunter;
+        let scan = self.prefs.hunter && (self.hunter.open || self.eng.hunter_on());
         if self.eng.hunter_on() != scan { self.eng.set_hunter(scan, &ctx); }
         // alerts reach the OS only when Settings says so (the page's log always gets them)
         { let mut h = self.eng.hunt.lock().unwrap(); if h.notify != self.prefs.hunter_notify { h.notify = self.prefs.hunter_notify; } }
@@ -1384,7 +1406,10 @@ impl App {
             self.alerts_tick(&a);
             self.tray_tick(&ctx, &a);
             egui::CentralPanel::default().frame(card(10)).show(ui, |ui| {
-                if hunting {
+                if self.earn.open {
+                    let relay = self.eng.relay.lock().unwrap().earn.clone();
+                    self.earn.show(ui, relay, &self.eng.real_keys);
+                } else if hunting {
                     // a coin picked there (row or alert line) opens in Perpetual, on 5 minute bars with the OI and funding panes
                     if let Some(b) = self.hunter.show(ui, &self.eng.hunt, self.eng.hunter_on(), &self.eng.off) {
                         if b != self.eng.base { self.pending_base = Some(b); }
@@ -1400,7 +1425,7 @@ impl App {
         if new_base.as_ref().is_some_and(|b| *b != self.eng.base) || new_mode.is_some_and(|m| m != self.mode) { self.back = Some((self.eng.base.clone(), self.mode)); }
         restart |= std::mem::take(&mut self.pending_restart);
         if let Some((e, on)) = self.venue_toggle.take() {
-            self.eng.set_venue(e, on, &ctx);
+            restart |= self.eng.set_venue(e, on, &ctx);
             if !on {
                 if self.chart.src == Some(e) { self.chart.src = None; }
                 if self.book.src == Some(e) { self.book.src = None; }
@@ -1422,7 +1447,7 @@ impl App {
             self.rate = (Instant::now(), 0, 0.0);
         }
         // a market chosen (pill, hotkey, command, a Hunter row) leaves the Hunter page
-        if let Some(m) = new_mode { self.mode = m; self.eng.ensure(m); self.hunter.open = false; }
+        if let Some(m) = new_mode { self.mode = m; self.eng.ensure(m); self.hunter.open = false; self.earn.close(); }
         // T1_SETTINGS=<tab>: open the settings dialog once (screenshots)
         if let Some(n) = std::env::var("T1_SETTINGS").ok().and_then(|s| s.parse().ok()) { if !self.shot_sent && self.started.elapsed().as_secs() < 2 { self.settings.open_tab(n); } }
         // T1_COMMAND=<text>: open the command bar with that text once (screenshots)

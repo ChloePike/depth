@@ -15,7 +15,11 @@ use crate::ws::{self, Frame, Spec};
 use crate::*;
 use crate::ws::run_resync;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// spot book depth we subscribe to and keep; Kraken does not send deletes for levels pushed out
@@ -52,17 +56,18 @@ pub fn spawn(sub: &Sub, tx: Tx) -> Vec<JoinHandle<()>> {
             }).await
         })],
         Market::Perp => {
-            let sym = format!("PF_{xbt}USD");
+            let sym: Arc<str> = format!("PF_{xbt}USD").into();
+            let (sym2, sym) = (sym.clone(), sym);
             let spec = move || {
                 // {"event":"ping"} is rejected; re-subscribing to heartbeat is the client keepalive (<60s)
                 let hb = json!({"event": "subscribe", "feed": "heartbeat"}).to_string();
                 ["trade", "book", "ticker"].iter().fold(Spec::new("kraken perp", "wss://futures.kraken.com/ws/v1").sub(hb.clone()), |s, feed| {
-                    s.sub(json!({"event": "subscribe", "feed": feed, "product_ids": [&sym]}).to_string())
+                    s.sub(json!({"event": "subscribe", "feed": feed, "product_ids": [&*sym2]}).to_string())
                 }).ping(Duration::from_secs(30), hb)
             };
             vec![tokio::spawn(run_resync(spec, move || {
                 let (e, mut seq) = (e.clone(), None);
-                move |f| on_perp(&e, &mut seq, f)
+                { let sym = sym.clone(); move |f| on_perp(&e, &sym, &mut seq, f) }
             }))]
         }
         Market::Option => vec![], // no public options market data
@@ -74,6 +79,17 @@ fn obj_levels(v: &Value) -> Vec<(f64, f64)> {
 }
 
 fn rfc_ms(v: &Value) -> i64 { v.as_str().map(iso_ms).unwrap_or(0) }
+
+/// Applies one v2 book row to `book`, drops levels Kraken pushed beyond `depth` (it sends no delete for them), returns
+/// the levels to emit: the kept book on a snapshot, else the row's levels plus the pushed-out deletes.
+fn spot_book(book: &mut Book, snapshot: bool, mut bids: Vec<(f64, f64)>, mut asks: Vec<(f64, f64)>, depth: usize) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    book.apply(snapshot, &bids, &asks);
+    let out_b: Vec<_> = book.bids().skip(depth).map(|(p, _)| (p, 0.0)).collect();
+    let out_a: Vec<_> = book.asks().skip(depth).map(|(p, _)| (p, 0.0)).collect();
+    book.apply(false, &out_b, &out_a);
+    if snapshot { bids = book.bids().collect(); asks = book.asks().collect(); } else { bids.extend(out_b); asks.extend(out_a); }
+    (bids, asks)
+}
 
 /// Kraken's v2 book checksum: CRC32 of the top 10 asks (low to high) then the top 10 bids (high to low),
 /// each price then qty written with the pair's decimals, the point and leading zeros removed.
@@ -104,18 +120,12 @@ fn on_spot(e: &Emit, sym: &str, book: &mut Book, prec: &mut Option<(usize, usize
             }
             "book" => {
                 let snapshot = v["type"] == "snapshot";
-                let (mut bids, mut asks) = (obj_levels(&d["bids"]), obj_levels(&d["asks"]));
-                book.apply(snapshot, &bids, &asks);
-                // levels pushed beyond DEPTH get no delete from Kraken; drop them here and downstream
-                let out_b: Vec<_> = book.bids().skip(DEPTH).map(|(p, _)| (p, 0.0)).collect();
-                let out_a: Vec<_> = book.asks().skip(DEPTH).map(|(p, _)| (p, 0.0)).collect();
-                book.apply(false, &out_b, &out_a);
+                let (bids, asks) = spot_book(book, snapshot, obj_levels(&d["bids"]), obj_levels(&d["asks"]), DEPTH);
                 if let (Some(pr), Some(want)) = (*prec, d["checksum"].as_u64()) && checksum(book, pr) as u64 != want {
                     if !snapshot { return false }
                     eprintln!("[kraken spot] {sym} snapshot checksum mismatch, not checking this session");
                     *prec = None;
                 }
-                if snapshot { bids = book.bids().collect(); asks = book.asks().collect(); } else { bids.extend(out_b); asks.extend(out_a); }
                 e.send(sym, rfc_ms(&d["timestamp"]), Event::Book { snapshot, bids, asks });
             }
             "ticker" => e.send(sym, rfc_ms(&d["timestamp"]), Event::Bbo {
@@ -127,24 +137,28 @@ fn on_spot(e: &Emit, sym: &str, book: &mut Book, prec: &mut Option<(usize, usize
 }
 
 /// returns false on a book sequence gap so the session restarts with a fresh snapshot
-fn on_perp(e: &Emit, seq: &mut Option<i64>, f: Frame) -> bool {
+fn on_perp(e: &Emit, sym: &Arc<str>, seq: &mut Option<i64>, f: Frame) -> bool {
     let Frame::Text(t) = f else { return true };
     let Ok(d) = serde_json::from_str::<Value>(t) else { return true };
     // subscription acks carry "event" plus the feed name
     if d.get("event").is_some() { return true; }
-    let sym = d["product_id"].as_str().unwrap_or("");
+    perp_row(e, sym, seq, &d)
+}
+
+/// One Futures frame of `sym` -> events; false = book seq gap on `sym` (the caller drops the session or resubscribes it)
+fn perp_row(e: &Emit, sym: &Arc<str>, seq: &mut Option<i64>, d: &Value) -> bool {
     match d["feed"].as_str().unwrap_or("") {
         // trade_snapshot replays old trades; skipped so reconnects do not double count
         "trade" => {
             // side = taker side; for liquidations the taker is the liquidation order
             let side = if d["side"] == "sell" { Side::Sell } else { Side::Buy };
             let (px, qty, ts) = (num(&d["price"]), num(&d["qty"]), d["time"].as_i64().unwrap_or(0));
-            e.send(sym, ts, Event::Trade { px, qty, side });
-            if d["type"] == "liquidation" { e.send(sym, ts, Event::Liquidation { px, qty, side }); }
+            e.send_arc(sym, ts, Event::Trade { px, qty, side });
+            if d["type"] == "liquidation" { e.send_arc(sym, ts, Event::Liquidation { px, qty, side }); }
         }
         "book_snapshot" => {
             *seq = d["seq"].as_i64();
-            e.send(sym, d["timestamp"].as_i64().unwrap_or(0), Event::Book { snapshot: true, bids: obj_levels(&d["bids"]), asks: obj_levels(&d["asks"]) });
+            e.send_arc(sym, d["timestamp"].as_i64().unwrap_or(0), Event::Book { snapshot: true, bids: obj_levels(&d["bids"]), asks: obj_levels(&d["asks"]) });
         }
         "book" => {
             let n = d["seq"].as_i64();
@@ -152,14 +166,14 @@ fn on_perp(e: &Emit, seq: &mut Option<i64>, f: Frame) -> bool {
             *seq = n;
             let l = vec![(num(&d["price"]), num(&d["qty"]))];
             let (bids, asks) = if d["side"] == "buy" { (l, vec![]) } else { (vec![], l) };
-            e.send(sym, d["timestamp"].as_i64().unwrap_or(0), Event::Book { snapshot: false, bids, asks });
+            e.send_arc(sym, d["timestamp"].as_i64().unwrap_or(0), Event::Book { snapshot: false, bids, asks });
         }
         "ticker" => {
             let ts = d["time"].as_i64().unwrap_or(0);
-            e.send(sym, ts, Event::Bbo { bid: num(&d["bid"]), bid_qty: num(&d["bid_size"]), ask: num(&d["ask"]), ask_qty: num(&d["ask_size"]) });
-            e.send(sym, ts, Event::Mark { mark: num(&d["markPrice"]), index: opt_num(&d["index"]),
+            e.send_arc(sym, ts, Event::Bbo { bid: num(&d["bid"]), bid_qty: num(&d["bid_size"]), ask: num(&d["ask"]), ask_qty: num(&d["ask_size"]) });
+            e.send_arc(sym, ts, Event::Mark { mark: num(&d["markPrice"]), index: opt_num(&d["index"]),
                 funding: opt_num(&d["relative_funding_rate_prediction"]).or_else(|| opt_num(&d["relative_funding_rate"])), next_funding_ms: d["next_funding_rate_time"].as_i64() });
-            e.send(sym, ts, Event::OpenInterest { oi: num(&d["openInterest"]), oi_usd: None });
+            e.send_arc(sym, ts, Event::OpenInterest { oi: num(&d["openInterest"]), oi_usd: None });
         }
         _ => {}
     }
@@ -304,13 +318,334 @@ async fn perp_history(sym: &str, tf: u32, res: &str, start: i64, end: i64, bars:
     let funding = fund?["rates"].as_array().into_iter().flatten()
         .map(|r| (rfc_ms(&r["timestamp"]), num(&r["relativeFundingRate"])))
         .filter(|(t, r)| *t >= start - 3_600_000 && *t < end + tf as i64 * 60_000 && r.is_finite()).collect();
-    Ok(History { klines: continuous_tf(klines, end, bars, tf), oi, funding, long_short: ls, taker })
+    Ok(History { klines: continuous_tf(klines, end, bars, tf), oi, funding, long_short: ls, taker, ..Default::default() })
 }
 
+
+// ---- full market (design phase 3c): `instruments` + `spawn_all` ----
+
+/// one connection's symbols: what `dynamic` subscribes at every (re)connect, so additions append here AND are sent
+type List = Arc<Mutex<Vec<Arc<str>>>>;
+const SPOT_PER_CONN: usize = 230; // 1344 online pairs / 6 sockets (design 3.1)
+const PERP_PER_CONN: usize = 110; // 209 PF_ products / 2 sockets
+const SPOT_DEPTH: usize = 25; // design 3: "book 25 list"
+const SPOT_KINDS: &[&str] = &["trade", "bbo", "book"];
+const PERP_KINDS: &[&str] = &["trade", "liq", "book", "bbo", "mark", "oi"];
+const FUT_API: &str = "https://futures.kraken.com/derivatives/api/v3";
+
+/// AssetPairs wsname (v1: XBT, XDG) -> WS v2 symbol (BTC, DOGE), either side of the slash
+fn v2_symbol(wsname: &str) -> String {
+    wsname.split('/').map(|c| match c { "XBT" => "BTC", "XDG" => "DOGE", c => c }).collect::<Vec<_>>().join("/")
+}
+
+/// Online spot pairs (all quotes) / tradeable `PF_` flexible futures. Margin and Option have no full-market path.
+/// ponytail: inverse `PI_` and dated `FF_` / `FI_` futures are left out (different margining / contract math).
+pub async fn instruments(market: Market) -> anyhow::Result<Vec<Instrument>> {
+    match market {
+        Market::Spot => {
+            let v = ws::get_json_w("https://api.kraken.com/0/public/AssetPairs", 1).await?;
+            if let Some(e) = v["error"].as_array().filter(|e| !e.is_empty()) { anyhow::bail!("kraken AssetPairs: {e:?}") }
+            Ok(parse_spot_instruments(&v))
+        }
+        Market::Perp => {
+            let v = ws::get_json_w(&format!("{FUT_API}/instruments"), 1).await?;
+            if v["result"] != "success" { anyhow::bail!("kraken instruments: {}", v["error"]) }
+            Ok(parse_perp_instruments(&v))
+        }
+        _ => Ok(vec![]),
+    }
+}
+
+fn parse_spot_instruments(v: &Value) -> Vec<Instrument> {
+    v["result"].as_object().into_iter().flatten().filter(|(_, p)| p["status"] == "online").filter_map(|(_, p)| {
+        let symbol = v2_symbol(p["wsname"].as_str()?);
+        let (base, quote) = symbol.split_once('/')?;
+        Some(Instrument { base: base.into(), quote: quote.into(), symbol: Arc::from(symbol.as_str()), ct_val: 1.0, funding_hours: None, listed_ms: None })
+    }).collect()
+}
+
+fn parse_perp_instruments(v: &Value) -> Vec<Instrument> {
+    v["instruments"].as_array().into_iter().flatten().filter(|p| p["tradeable"] == true && p["suspended"] != true).filter_map(|p| {
+        let id = p["symbol"].as_str().filter(|s| s.starts_with("PF_"))?;
+        let (base, quote) = p["pair"].as_str()?.split_once(':')?;
+        let ct_val = opt_num(&p["contractSize"]).filter(|c| *c > 0.0)?;
+        Some(Instrument { symbol: Arc::from(id), base: alias::unified_base(Exchange::Kraken, base), quote: quote.into(), ct_val,
+            // the ticker's relative funding rate is hourly
+            funding_hours: Some(1), listed_ms: p["openingDate"].as_str().map(iso_ms).filter(|t| *t > 0) })
+    }).collect()
+}
+
+fn names(list: &[Arc<str>]) -> Vec<&str> { list.iter().map(|s| &**s).collect() }
+
+/// the three subscribe messages of one socket's symbol list (spot: trade / bbo ticker / book; futures: trade / book / ticker)
+fn sub_msgs(market: Market, list: &[Arc<str>]) -> Vec<String> {
+    if market == Market::Perp {
+        return ["trade", "book", "ticker"].iter().map(|f| json!({"event": "subscribe", "feed": f, "product_ids": names(list)}).to_string()).collect();
+    }
+    vec![
+        json!({"method": "subscribe", "params": {"channel": "trade", "symbol": names(list)}}).to_string(),
+        json!({"method": "subscribe", "params": {"channel": "ticker", "symbol": names(list), "event_trigger": "bbo"}}).to_string(),
+        json!({"method": "subscribe", "params": {"channel": "book", "symbol": names(list), "depth": SPOT_DEPTH}}).to_string(),
+    ]
+}
+
+/// aborts the task when dropped
+struct Abort(JoinHandle<()>);
+impl Drop for Abort { fn drop(&mut self) { self.0.abort() } }
+
+/// `true`/`false` from `Spec::state` -> ConnEvent Up / Down
+fn watch(name: Arc<str>, symbols: impl Fn() -> Arc<[Arc<str>]> + Send + 'static, kinds: &'static [&'static str], conn_tx: ConnTx) -> (mpsc::UnboundedSender<bool>, JoinHandle<()>, Arc<AtomicBool>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    (tx, tokio::spawn(async move {
+        while let Some(up) = rx.recv().await {
+            f.store(up, Ordering::Relaxed);
+            let _ = conn_tx.send(if up { ConnEvent::Up { name: name.clone(), symbols: symbols(), kinds, recv: now_ms() } } else { ConnEvent::Down { name: name.clone(), recv: now_ms() } });
+        }
+    }), flag)
+}
+
+/// One paced socket; dropping it aborts its tasks
+struct Conn { name: Arc<str>, up: Arc<AtomicBool>, list: List, dyn_tx: mpsc::UnboundedSender<String>, _tasks: [Abort; 2] }
+
+fn conn(e: &Emit, i: usize, symbols: Vec<Arc<str>>, conn_tx: &ConnTx) -> Conn {
+    let market = e.market;
+    let name: Arc<str> = format!("kraken {} {i}", if market == Market::Perp { "perp" } else { "spot" }).into();
+    let list: List = Arc::new(Mutex::new(symbols));
+    let (dyn_tx, dyn_rx) = mpsc::unbounded_channel();
+    let kinds = if market == Market::Perp { PERP_KINDS } else { SPOT_KINDS };
+    let (st_tx, st, up) = watch(name.clone(), { let l = list.clone(); move || l.lock().unwrap().clone().into() }, kinds, conn_tx.clone());
+    let l = list.clone();
+    let dynamic = move || sub_msgs(market, &l.lock().unwrap());
+    let (e, dtx, l) = (e.clone(), dyn_tx.clone(), list.clone());
+    let run = if market == Market::Perp {
+        // re-subscribing to heartbeat is the keepalive (see `spawn`)
+        let hb = json!({"event": "subscribe", "feed": "heartbeat"}).to_string();
+        let sp = Spec::new(name.to_string(), "wss://futures.kraken.com/ws/v1").paced().send_gap(Duration::from_millis(250))
+            .sub(hb.clone()).ping(Duration::from_secs(30), hb).state(st_tx).dynamic(dynamic, dyn_rx);
+        let mut seqs = HashMap::new();
+        tokio::spawn(ws::run(sp, move |f| on_perp_all(&e, &l, &mut seqs, &dtx, f)))
+    } else {
+        let sp = Spec::new(name.to_string(), "wss://ws.kraken.com/v2").paced().send_gap(Duration::from_millis(250))
+            .ping(Duration::from_secs(30), r#"{"method":"ping"}"#).state(st_tx).dynamic(dynamic, dyn_rx);
+        let mut books = HashMap::new();
+        tokio::spawn(ws::run(sp, move |f| on_spot_all(&e, &l, &mut books, f)))
+    };
+    Conn { name, up, list, dyn_tx, _tasks: [Abort(run), Abort(st)] }
+}
+
+/// the socket's own Arc of `s` (the one `send_arc` takes), None for a symbol that is not on its list
+fn known(list: &List, s: &str) -> Option<Arc<str>> { list.lock().unwrap().iter().find(|x| &***x == s).cloned() }
+
+/// Frames of a full-market spot socket; `books` fills lazily from `list` (so additions work), unknown symbols are
+/// dropped. A refused subscribe (a wrong v2 name) is logged.
+fn on_spot_all(e: &Emit, list: &List, books: &mut HashMap<Arc<str>, Book>, f: Frame) {
+    let Frame::Text(t) = f else { return };
+    let Ok(v) = serde_json::from_str::<Value>(t) else { return };
+    if v["method"] == "subscribe" && v["success"] == false { eprintln!("[kraken spot] subscribe {}: {}", v["result"]["symbol"], v["error"]); }
+    for d in v["data"].as_array().into_iter().flatten() {
+        let Some(s) = d["symbol"].as_str() else { continue };
+        let Some(sym) = books.get_key_value(s).map(|(k, _)| k.clone()).or_else(|| known(list, s)) else { continue };
+        let ts = rfc_ms(&d["timestamp"]);
+        match v["channel"].as_str().unwrap_or("") {
+            "trade" => {
+                let side = if d["side"] == "sell" { Side::Sell } else { Side::Buy };
+                e.send_arc(&sym, ts, Event::Trade { px: num(&d["price"]), qty: num(&d["qty"]), side });
+            }
+            "book" => {
+                let snapshot = v["type"] == "snapshot";
+                let book = books.entry(sym.clone()).or_default();
+                let (bids, asks) = spot_book(book, snapshot, obj_levels(&d["bids"]), obj_levels(&d["asks"]), SPOT_DEPTH);
+                e.send_arc(&sym, ts, Event::Book { snapshot, bids, asks });
+            }
+            "ticker" => e.send_arc(&sym, ts, Event::Bbo { bid: num(&d["bid"]), bid_qty: num(&d["bid_qty"]), ask: num(&d["ask"]), ask_qty: num(&d["ask_qty"]) }),
+            _ => {}
+        }
+    }
+}
+
+/// Frames of a full-market futures socket. `seqs`: last book seq per product, absent / None while waiting for a
+/// snapshot; a gap resubscribes that product's book only (3.5), the socket stays up.
+fn on_perp_all(e: &Emit, list: &List, seqs: &mut HashMap<Arc<str>, Option<i64>>, dyn_tx: &mpsc::UnboundedSender<String>, f: Frame) {
+    let Frame::Text(t) = f else { return };
+    let Ok(d) = serde_json::from_str::<Value>(t) else { return };
+    if d.get("event").is_some() { return }
+    let Some(s) = d["product_id"].as_str() else { return };
+    let Some(sym) = seqs.get_key_value(s).map(|(k, _)| k.clone()).or_else(|| known(list, s)) else { return };
+    let seq = seqs.entry(sym.clone()).or_default();
+    if d["feed"] == "book" && seq.is_none() { return }
+    if !perp_row(e, &sym, seq, &d) && seq.take().is_some() {
+        // ponytail: no cap on resubscribes; a venue that gaps constantly would hit its subscribe limits
+        for ev in ["unsubscribe", "subscribe"] { let _ = dyn_tx.send(json!({"event": ev, "feed": "book", "product_ids": [&*sym]}).to_string()); }
+    }
+}
+
+/// Whole market of one Kraken market: spot 230 pairs per socket, futures 110 products per socket. Margin and Option stay
+/// on the per-base path. `tier_a` is unused: every spot book is depth 25, every futures book is the full seq-checked feed.
+pub fn spawn_all(market: Market, universe: Vec<Instrument>, _tier_a: TierA, tx: Tx, conn_tx: ConnTx) -> Handle {
+    if !matches!(market, Market::Perp | Market::Spot) { return Handle::empty() }
+    let e = Emit { ex: Exchange::Kraken, market, tx };
+    let cap = if market == Market::Perp { PERP_PER_CONN } else { SPOT_PER_CONN };
+    let mut seen = HashSet::new();
+    let symbols: Vec<Arc<str>> = universe.into_iter().filter(|i| seen.insert(i.symbol.clone())).map(|i| i.symbol).collect();
+    let mut conns: Vec<Conn> = symbols.chunks(cap).enumerate().map(|(i, c)| conn(&e, i, c.to_vec(), &conn_tx)).collect();
+    let (add, mut add_rx) = mpsc::unbounded_channel::<Vec<Instrument>>();
+    let task = tokio::spawn(async move {
+        while let Some(new) = add_rx.recv().await { add_symbols(&e, &mut conns, new, &conn_tx, cap) }
+        // the caller dropped Handle.add: keep streaming what is subscribed (aborting Handle.tasks stops it)
+        std::future::pending::<()>().await
+    });
+    Handle { add, remove: None, tasks: vec![task] }
+}
+
+/// New instruments: appended to the last connection with room, else a new one; the subscribe messages go out for the
+/// appended symbols, then Up again with the whole list so coverage includes them
+fn add_symbols(e: &Emit, conns: &mut Vec<Conn>, new: Vec<Instrument>, conn_tx: &ConnTx, cap: usize) {
+    let (n0, mut fresh) = (conns.len(), HashMap::<usize, Vec<Arc<str>>>::new());
+    for i in new {
+        if conns.iter().any(|c| c.list.lock().unwrap().contains(&i.symbol)) { continue }
+        match conns.last().filter(|c| c.list.lock().unwrap().len() < cap) {
+            Some(c) => {
+                c.list.lock().unwrap().push(i.symbol.clone());
+                // a connection opened in this batch reads its list at connect time: nothing to send
+                if conns.len() <= n0 { fresh.entry(conns.len() - 1).or_default().push(i.symbol) }
+            }
+            None => { let n = conns.len(); conns.push(conn(e, n, vec![i.symbol], conn_tx)) }
+        }
+    }
+    let kinds = if e.market == Market::Perp { PERP_KINDS } else { SPOT_KINDS };
+    for (c, syms) in fresh {
+        let c = &conns[c];
+        for m in sub_msgs(e.market, &syms) { let _ = c.dyn_tx.send(m); }
+        // ponytail: a socket that is down re-announces everything on its own Up
+        if c.up.load(Ordering::Relaxed) { let _ = conn_tx.send(ConnEvent::Up { name: c.name.clone(), symbols: c.list.lock().unwrap().clone().into(), kinds, recv: now_ms() }); }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect(market: Market, f: impl FnOnce(&Emit)) -> Vec<Msg> {
+        let (tx, mut rx) = mpsc::channel(crate::TX_CAP);
+        f(&Emit { ex: Exchange::Kraken, market, tx });
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+    fn list(items: &[&str]) -> List { Arc::new(Mutex::new(items.iter().map(|s| Arc::from(*s)).collect())) }
+    fn frame(f: &mut impl FnMut(Frame), v: Value) { f(Frame::Text(&v.to_string())) }
+
+    #[test]
+    fn spot_instruments_map_wsname_to_v2_and_keep_online_only() {
+        let v = json!({"error": [], "result": {
+            "XXBTZUSD": {"wsname": "XBT/USD", "status": "online"}, "ETHXBT": {"wsname": "ETH/XBT", "status": "online"},
+            "XDGUSD": {"wsname": "XDG/USD", "status": "online"}, "AAAEUR": {"wsname": "AAA/EUR", "status": "cancel_only"},
+            "BBBEUR": {"wsname": "BBB/EUR", "status": "post_only"}}});
+        let r = parse_spot_instruments(&v);
+        let got: Vec<_> = r.iter().map(|i| (&*i.symbol, i.base.as_str(), i.quote.as_str())).collect();
+        assert_eq!(got, [("ETH/BTC", "ETH", "BTC"), ("DOGE/USD", "DOGE", "USD"), ("BTC/USD", "BTC", "USD")]);
+        assert!(r.iter().all(|i| i.ct_val == 1.0 && i.funding_hours.is_none()));
+    }
+
+    #[test]
+    fn perp_instruments_keep_tradeable_pf_only() {
+        let p = |s: &str, t: bool, susp: bool| json!({"symbol": s, "pair": "BTC:USD", "tradeable": t, "suspended": susp, "contractSize": 1, "openingDate": "2022-03-22T13:15:36Z"});
+        let v = json!({"result": "success", "instruments": [p("PF_XBTUSD", true, false), p("PI_XBTUSD", true, false), p("FF_XBTUSD_261225", true, false), p("PF_AAAUSD", false, false), p("PF_BBBUSD", true, true)]});
+        let r = parse_perp_instruments(&v);
+        assert_eq!(r.len(), 1);
+        assert_eq!((&*r[0].symbol, r[0].base.as_str(), r[0].quote.as_str(), r[0].ct_val, r[0].funding_hours, r[0].listed_ms), ("PF_XBTUSD", "BTC", "USD", 1.0, Some(1), Some(1647954936000)));
+    }
+
+    #[test]
+    fn sub_msgs_three_per_socket_and_the_budget_holds() {
+        let l: Vec<Arc<str>> = (0..SPOT_PER_CONN).map(|i| Arc::from(format!("C{i}/USD").as_str())).collect();
+        let m: Vec<Value> = sub_msgs(Market::Spot, &l).iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.iter().map(|x| x["params"]["channel"].as_str().unwrap()).collect::<Vec<_>>(), ["trade", "ticker", "book"]);
+        assert_eq!((&m[1]["params"]["event_trigger"], &m[2]["params"]["depth"]), (&json!("bbo"), &json!(SPOT_DEPTH)));
+        assert!(m.iter().all(|x| x["params"]["symbol"] == json!(names(&l))));
+        let m: Vec<Value> = sub_msgs(Market::Perp, &l).iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(m.iter().map(|x| x["feed"].as_str().unwrap()).collect::<Vec<_>>(), ["trade", "book", "ticker"]);
+        assert!(m.iter().all(|x| x["event"] == "subscribe" && x["product_ids"] == json!(names(&l))));
+        assert_eq!((1344usize.div_ceil(SPOT_PER_CONN), 209usize.div_ceil(PERP_PER_CONN)), (6, 2));
+    }
+
+    #[test]
+    fn spot_frames_route_by_symbol_and_trim_beyond_depth() {
+        let l = list(&["BTC/USD"]);
+        let mut books = HashMap::new();
+        let lv = |from: u32, n: u32| (from..from + n).map(|p| json!({"price": p as f64, "qty": 1.0})).collect::<Vec<_>>();
+        let m = collect(Market::Spot, |e| {
+            let mut f = |f: Frame| on_spot_all(e, &l, &mut books, f);
+            frame(&mut f, json!({"channel": "trade", "type": "update", "data": [{"symbol": "BTC/USD", "side": "sell", "price": 5.0, "qty": 2.0, "timestamp": "2026-01-01T00:00:00Z"}]}));
+            frame(&mut f, json!({"channel": "ticker", "type": "update", "data": [{"symbol": "BTC/USD", "bid": 1.0, "bid_qty": 2.0, "ask": 3.0, "ask_qty": 4.0}]}));
+            frame(&mut f, json!({"channel": "book", "type": "snapshot", "data": [{"symbol": "BTC/USD", "bids": lv(100, 26), "asks": []}]}));
+            frame(&mut f, json!({"channel": "book", "type": "update", "data": [{"symbol": "BTC/USD", "bids": lv(200, 1), "asks": []}]}));
+            frame(&mut f, json!({"channel": "trade", "data": [{"symbol": "ETH/USD", "side": "buy", "price": 1.0, "qty": 1.0}]}));
+            frame(&mut f, json!({"method": "subscribe", "success": false, "error": "Currency pair not supported", "result": {"symbol": "X/USD"}}));
+        });
+        assert_eq!(m.len(), 4);
+        assert!(matches!(m[0].ev, Event::Trade { qty, side: Side::Sell, .. } if qty == 2.0));
+        assert!(matches!(m[1].ev, Event::Bbo { ask_qty, .. } if ask_qty == 4.0));
+        assert!(matches!(&m[2].ev, Event::Book { snapshot: true, bids, .. } if bids.len() == SPOT_DEPTH));
+        // the new best bid pushes the lowest kept level (101, the snapshot's 100 was trimmed) out: a qty-0 delete follows it
+        assert!(matches!(&m[3].ev, Event::Book { snapshot: false, bids, .. } if bids.len() == 2 && bids[0] == (200.0, 1.0) && bids[1].1 == 0.0));
+        assert!(Arc::ptr_eq(&m[0].symbol, &l.lock().unwrap()[0]));
+    }
+
+    #[test]
+    fn perp_gap_resubscribes_that_product_only() {
+        let l = list(&["A", "B"]);
+        let (dtx, mut drx) = mpsc::unbounded_channel();
+        let book = |id: &str, feed: &str, seq: i64| json!({"feed": feed, "product_id": id, "seq": seq, "timestamp": 1, "side": "buy", "price": 1.0, "qty": 1.0, "bids": [], "asks": []});
+        let m = collect(Market::Perp, |e| {
+            let mut seqs = HashMap::new();
+            let mut f = |f: Frame| on_perp_all(e, &l, &mut seqs, &dtx, f);
+            frame(&mut f, book("A", "book_snapshot", 10));
+            frame(&mut f, book("B", "book_snapshot", 20));
+            frame(&mut f, book("A", "book", 12)); // gap: dropped, A resubscribed
+            frame(&mut f, book("A", "book", 13)); // waiting for the snapshot: dropped, no second resubscribe
+            frame(&mut f, book("B", "book", 21));
+            frame(&mut f, book("A", "book_snapshot", 30));
+            frame(&mut f, book("A", "book", 31));
+            frame(&mut f, json!({"feed": "ticker", "product_id": "A", "time": 5, "bid": 1.0, "ask": 2.0, "bid_size": 1.0, "ask_size": 1.0, "markPrice": 1.5, "index": 1.4,
+                "relative_funding_rate_prediction": 0.0001, "openInterest": 9.0}));
+            frame(&mut f, json!({"feed": "trade", "product_id": "B", "type": "liquidation", "side": "sell", "price": 1.0, "qty": 1.0, "time": 6}));
+            frame(&mut f, json!({"feed": "trade_snapshot", "product_id": "B", "trades": []}));
+            frame(&mut f, json!({"event": "subscribed", "feed": "book", "product_ids": ["A"]}));
+            frame(&mut f, json!({"feed": "heartbeat", "time": 1}));
+            frame(&mut f, book("C", "book_snapshot", 1)); // not on the list
+        });
+        let got: Vec<_> = m.iter().map(|m| (&*m.symbol, std::mem::discriminant(&m.ev) == std::mem::discriminant(&Event::Book { snapshot: true, bids: vec![], asks: vec![] }))).collect();
+        assert_eq!(got[..5], [("A", true), ("B", true), ("B", true), ("A", true), ("A", true)]);
+        assert!(matches!(m[5].ev, Event::Bbo { .. }) && matches!(m[6].ev, Event::Mark { funding: Some(f), .. } if f == 0.0001) && matches!(m[7].ev, Event::OpenInterest { .. }));
+        assert!(matches!(m[8].ev, Event::Trade { .. }) && matches!(m[9].ev, Event::Liquidation { .. }) && m.len() == 10);
+        let sent: Vec<Value> = std::iter::from_fn(|| drx.try_recv().ok()).map(|s| serde_json::from_str(&s).unwrap()).collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[0]["event"].as_str(), sent[1]["event"].as_str()), (Some("unsubscribe"), Some("subscribe")));
+        assert!(sent.iter().all(|s| s["feed"] == "book" && s["product_ids"] == json!(["A"])));
+    }
+
+    #[tokio::test]
+    async fn add_appends_once_and_re_announces() {
+        let (tx, _rx) = mpsc::channel(crate::TX_CAP);
+        let (ctx, mut crx) = mpsc::unbounded_channel();
+        let (dyn_tx, mut drx) = mpsc::unbounded_channel();
+        let e = Emit { ex: Exchange::Kraken, market: Market::Spot, tx };
+        let ab = || Abort(tokio::spawn(async {}));
+        let mut conns = vec![Conn { name: "kraken spot 0".into(), up: Arc::new(AtomicBool::new(true)), list: list(&["A/USD"]), dyn_tx, _tasks: [ab(), ab()] }];
+        let ins = |s: &str| Instrument { symbol: s.into(), base: "X".into(), quote: "USD".into(), ct_val: 1.0, funding_hours: None, listed_ms: None };
+        add_symbols(&e, &mut conns, vec![ins("A/USD"), ins("B/USD"), ins("C/USD"), ins("B/USD")], &ctx, 230);
+        // A is already known and the second B is a duplicate: only B and C are appended
+        assert_eq!(conns[0].list.lock().unwrap().len(), 3);
+        for _ in 0..3 { let m: Value = serde_json::from_str(&drx.try_recv().unwrap()).unwrap(); assert_eq!(m["params"]["symbol"], json!(["B/USD", "C/USD"])); }
+        assert!(drx.try_recv().is_err(), "three subscribe messages per connection");
+        let Ok(ConnEvent::Up { symbols, .. }) = crx.try_recv() else { panic!("no Up") };
+        assert_eq!(symbols.len(), 3);
+        conns[0].up.store(false, Ordering::Relaxed);
+        add_symbols(&e, &mut conns, vec![ins("D/USD")], &ctx, 230);
+        assert!(crx.try_recv().is_err());
+    }
 
     /// BTC/USD frames recorded from ws.kraken.com/v2 at depth 10 (price 1, lot 8 decimals)
     const SNAP: &str = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/USD","bids":[{"price":64259.9,"qty":0.45647182},{"price":64259.8,"qty":0.16056880},{"price":64259.7,"qty":0.88401733},{"price":64259.6,"qty":1.40135277},{"price":64259.0,"qty":0.00006120},{"price":64258.7,"qty":0.01405414},{"price":64258.4,"qty":0.38905381},{"price":64257.1,"qty":0.38906167},{"price":64255.3,"qty":0.11613834},{"price":64255.2,"qty":0.50448797}],"asks":[{"price":64260.0,"qty":0.45775163},{"price":64261.1,"qty":0.00030000},{"price":64262.1,"qty":0.00006120},{"price":64262.8,"qty":0.00013000},{"price":64265.3,"qty":0.00006120},{"price":64267.5,"qty":0.23339958},{"price":64270.0,"qty":0.00549027},{"price":64270.1,"qty":0.38898364},{"price":64271.1,"qty":0.00040000},{"price":64272.4,"qty":0.03111755}],"checksum":3545495236,"timestamp":"2026-11-15T06:13:48.184329Z"}]}"#;
@@ -318,7 +653,7 @@ mod tests {
 
     /// what on_spot returns per frame, and how many books it sent
     fn feed(frames: &[&str], prec: (usize, usize)) -> (Vec<bool>, usize) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(crate::TX_CAP);
         let e = Emit { ex: Exchange::Kraken, market: Market::Spot, tx };
         let (mut book, mut prec) = (Book::default(), Some(prec));
         let ok = frames.iter().map(|t| on_spot(&e, "BTC/USD", &mut book, &mut prec, Frame::Text(t))).collect();

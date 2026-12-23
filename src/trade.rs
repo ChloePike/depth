@@ -82,9 +82,23 @@ pub const KEY_VENUES: [Exchange; 9] = [Exchange::Bybit, Exchange::Binance, Excha
 
 fn kc_account(ex: Exchange, what: &str) -> String { format!("{}-{what}{}", venue(ex), if testnet() { "-testnet" } else { "" }) }
 
+/// What a key is for (A41). Trade: the terminal's (Keychain "<venue>-key" ...). Withdraw: the client's cross-venue
+/// withdrawals for Earn ("<venue>-wd-key" ...), apart from the trade key so that neither alone can both trade and move
+/// coins out. A third kind, the Earn key, is never stored here: it is sealed to the core server (relay::keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { Trade, Withdraw }
+
+impl Role { fn tag(self) -> &'static str { match self { Role::Trade => "", Role::Withdraw => "wd-" } } }
+
+/// Venues whose withdrawal key the client takes (Earn rotation; Hyperliquid withdrawals need the main wallet's key).
+pub const WITHDRAW_VENUES: [Exchange; 6] = [Exchange::Binance, Exchange::Bybit, Exchange::Okx, Exchange::Bitget, Exchange::Gate, Exchange::Deribit];
+
 /// Read keys from the OS secret store (macOS Keychain, Windows Credential Manager, libsecret).
-pub fn keychain(ex: Exchange) -> Option<Keys> {
-    let get = |what: &str| crate::sys::secret_get(&kc_account(ex, what));
+pub fn keychain(ex: Exchange) -> Option<Keys> { keychain_as(ex, Role::Trade) }
+
+/// `keychain` for a role's items.
+pub fn keychain_as(ex: Exchange, role: Role) -> Option<Keys> {
+    let get = |what: &str| crate::sys::secret_get(&kc_account(ex, &format!("{}{what}", role.tag())));
     let extra = get("passphrase");
     if needs_extra(ex) && extra.is_none() { return None; }
     Some(Keys { key: get("key")?, secret: get("secret")?, extra, demo: false })
@@ -92,14 +106,18 @@ pub fn keychain(ex: Exchange) -> Option<Keys> {
 
 /// Store keys for `ex` in the Keychain (replacing existing items). `extra` is the passphrase /
 /// third secret where the venue needs one; None removes it.
-pub fn save_keys(ex: Exchange, key: &str, secret: &str, extra: Option<&str>) -> Result<()> {
+pub fn save_keys(ex: Exchange, key: &str, secret: &str, extra: Option<&str>) -> Result<()> { save_keys_as(ex, Role::Trade, key, secret, extra) }
+
+/// `save_keys` for a role's items.
+pub fn save_keys_as(ex: Exchange, role: Role, key: &str, secret: &str, extra: Option<&str>) -> Result<()> {
     if key.trim().is_empty() || secret.trim().is_empty() { bail!("key and secret are required"); }
     if needs_extra(ex) && extra.is_none_or(|e| e.trim().is_empty()) { bail!("{ex:?} also needs its passphrase"); }
-    kc_set(&kc_account(ex, "key"), key.trim())?;
-    kc_set(&kc_account(ex, "secret"), secret.trim())?;
+    let acct = |what: &str| kc_account(ex, &format!("{}{what}", role.tag()));
+    kc_set(&acct("key"), key.trim())?;
+    kc_set(&acct("secret"), secret.trim())?;
     match extra.map(str::trim).filter(|e| !e.is_empty()) {
-        Some(e) => kc_set(&kc_account(ex, "passphrase"), e)?,
-        None => kc_delete(&kc_account(ex, "passphrase")),
+        Some(e) => kc_set(&acct("passphrase"), e)?,
+        None => kc_delete(&acct("passphrase")),
     }
     Ok(())
 }
@@ -108,8 +126,11 @@ fn kc_set(account: &str, value: &str) -> Result<()> { crate::sys::secret_set(acc
 fn kc_delete(account: &str) { crate::sys::secret_delete(account) }
 
 /// Remove every Keychain item of `ex`.
-pub fn delete_keys(ex: Exchange) {
-    for what in ["key", "secret", "passphrase"] { kc_delete(&kc_account(ex, what)); }
+pub fn delete_keys(ex: Exchange) { delete_keys_as(ex, Role::Trade) }
+
+/// `delete_keys` for a role's items.
+pub fn delete_keys_as(ex: Exchange, role: Role) {
+    for what in ["key", "secret", "passphrase"] { kc_delete(&kc_account(ex, &format!("{}{what}", role.tag()))); }
 }
 
 /// Field labels for the key form: (key, secret, extra) — extra None when the venue has none.
@@ -1063,6 +1084,22 @@ fn merge_same_second(rows: Vec<ClosedPnl>) -> Vec<ClosedPnl> {
         match out.iter_mut().find(|c| c.symbol == r.symbol && c.ts / 1000 == r.ts / 1000) { Some(c) => c.pnl += r.pnl, None => out.push(r) }
     }
     out
+}
+
+// ---------------------------------------------------------------- signed reads
+
+/// One signed READ (GET) on a venue's private REST: Earn product lists, coin / network configs. `path` is the
+/// venue's own path; `query` pairs are sent unescaped (plain coin names, numbers). Only the venues `earn` reads.
+pub async fn read(ex: Exchange, k: &Keys, path: &str, query: &[(&str, String)]) -> Result<Value> {
+    let q = query.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join("&");
+    match ex {
+        Exchange::Binance => binance_at(k, binance::sapi_url(), reqwest::Method::GET, path, query).await,
+        Exchange::Bybit => bybit(k, true, path, Value::Object(query.iter().map(|(a, b)| (a.to_string(), json!(b))).collect())).await,
+        Exchange::Okx => okx::okx(k, None, &if q.is_empty() { path.to_string() } else { format!("{path}?{q}") }).await,
+        Exchange::Bitget => bitget::bitget(k, false, path, query, None).await,
+        Exchange::Gate => gate::gate(k, reqwest::Method::GET, path, &q, None).await,
+        _ => bail!("{ex:?}: no signed read"),
+    }
 }
 
 // ---------------------------------------------------------------- wallets and transfers
