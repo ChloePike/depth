@@ -42,7 +42,9 @@ reach stays red in the status bar; the others keep working.
 - **Stocks and commodities**: pick them by their Binance name (XAU, BZ, CL, AAPL…). Depth finds the
   same market on the other venues under their own names (Hyperliquid `xyz:GOLD`, Lighter `BRENTOIL`,
   MEXC `UKOIL`, `AAPLSTOCK`…) and aggregates them. A venue whose same-name market is a different
-  asset (another currency, another scale) is left out.
+  asset (another currency, another scale) is left out. Hyperliquid's HIP-3 markets with no counterpart
+  elsewhere are in the list under their own name (`xyz:SP500`, `io:OAI`): charts and book only, orders on
+  HIP-3 markets are not supported yet.
 - **Market**: Spot / Margin / Perpetual / Options (⌘1–⌘4).
 - **Venues**: click a venue in the status bar to disconnect it; only that venue's connections close.
   Latency: green < 150 ms, orange < 400 ms, red above.

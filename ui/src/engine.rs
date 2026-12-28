@@ -3572,7 +3572,7 @@ fn server_covers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>,
 }
 
 /// Every USDT/USDC-quoted base on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
-/// Hyperliquid, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
+/// Hyperliquid with its HIP-3 dexes, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
 /// quote volume and open interest summed. A venue that fails is skipped. In relay mode the core server's
 /// `Tickers` rows (`server`, from `relay::Status`) stand in for the REST reads of the venue-markets they cover: the
 /// server wins, those venues are not polled (what remains is tunneled REST at P3).
@@ -3600,12 +3600,13 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
     // Bybit, OKX and Hyperliquid as the Hunter scanner last read them (every 15-30 s while it runs);
     // Binance spot is read here and shared with it
     let url = |s: Src| s.url();
-    let (bf, bs, by, ox, hl) = tokio::join!(
+    let (bf, bs, by, ox, hl, h3) = tokio::join!(
         unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/ticker/24hr")),
         unless(have(Exchange::Binance, Market::Spot), shared(url(Src::BinanceSpot), 0, ws::get_json(url(Src::BinanceSpot)))),
         unless(have(Exchange::Bybit, Market::Perp), shared(url(Src::BybitPerp), 90_000, ws::get_json(url(Src::BybitPerp)))),
         unless(have(Exchange::Okx, Market::Perp), shared(url(Src::OkxPerp), 90_000, ws::get_json(url(Src::OkxPerp)))),
         unless(have(Exchange::Hyperliquid, Market::Perp), shared(url(Src::HlPerp), 90_000, ws::post_json(url(Src::HlPerp), &hl_req))),
+        unless(have(Exchange::Hyperliquid, Market::Perp), shared("hyperliquid hip-3", 90_000, depth::ex::hyperliquid::hip3_ctxs())),
     );
     let (bg, gt, mx, oo, mm) = tokio::join!(
         unless(have(Exchange::Bitget, Market::Perp), shared(url(Src::BitgetPerp), 90_000, ws::get_json(url(Src::BitgetPerp)))),
@@ -3672,7 +3673,7 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
         },
         Err(e) => log_fetch(&e, "okx"),
     }
-    match hl {
+    for r in [hl, h3] { match r {
         Ok((_, v)) => {
             let names = v[0]["universe"].as_array().cloned().unwrap_or_default();
             for (u, c) in names.iter().zip(v[1].as_array().into_iter().flatten()) {
@@ -3685,7 +3686,7 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
             }
         }
         Err(e) => log_fetch(&e, "hyperliquid"),
-    }
+    } }
     match bg {
         Ok((_, v)) => for x in v["data"].as_array().into_iter().flatten() {
             if let Some(b) = x["symbol"].as_str().and_then(|s| s.strip_suffix("USDT")).and_then(|b| unify(Exchange::Bitget, b)) {
@@ -3775,7 +3776,7 @@ async fn binance_oi(tickers: &serde_json::Value) {
 }
 
 /// The newest all-symbol payloads read by the picker's minute poll (`all_tickers`) or the Hunter
-/// scanner, by URL, so neither fetches what the other just did: (URL, read at ms, payload).
+/// scanner, by URL (HIP-3: a name, its payload joins several requests), so neither fetches what the other just did: (URL, read at ms, payload).
 static SHARED: Mutex<Vec<(&'static str, i64, Arc<serde_json::Value>)>> = Mutex::new(Vec::new());
 
 fn peek(url: &str, max_age: i64) -> Option<(i64, Arc<serde_json::Value>)> {

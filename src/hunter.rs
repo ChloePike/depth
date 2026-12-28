@@ -543,9 +543,11 @@ impl Src {
 fn ok(b: &str) -> bool { !b.is_empty() && !b.contains('_') && !b.contains('-') && b.is_ascii() }
 
 /// A venue's own perp base under the unified (Binance) name (Bybit AMDSTOCK -> AMD); None when its
-/// same-name market is another asset (crate alias table), so it never merges into that coin.
+/// same-name market is another asset (crate alias table), so it never merges into that coin. A HIP-3 market
+/// outside the table is upper-cased like every base in the app ("xyz:SP500" -> "XYZ:SP500").
 pub fn unify(ex: Exchange, b: &str) -> Option<String> {
-    let u = alias::unified_base(ex, b);
+    let mut u = alias::unified_base(ex, b);
+    if u.contains(':') { u.make_ascii_uppercase(); }
     alias::venue_base(ex, Market::Perp, &u).is_some().then_some(u)
 }
 
@@ -1044,6 +1046,7 @@ mod tests {
         let x = parse(Src::HlPerp, &hl, &mut m);
         assert_eq!(x.iter().map(|t| (t.base.as_str(), t.px)).collect::<Vec<_>>(), vec![("BTC", 80360.5), ("XAU", 4000.0)]);
         assert_eq!(x[0].fund, Some(0.0000125));
+        assert_eq!(unify(E::Hyperliquid, "xyz:SP500").as_deref(), Some("XYZ:SP500"));
 
         // Binance: the all-market streams, funding per hour once the intervals are known
         let x = one(Src::BinanceMini, json!([{"e": "24hrMiniTicker", "s": "BTCUSDT", "c": "80300", "o": "80000", "v": "100", "q": "8030000"}, {"s": "BTCUSDT_261225", "c": "81000"}]), &mut m);

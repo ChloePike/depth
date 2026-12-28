@@ -326,9 +326,10 @@ pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
     // every order starts here: a market this venue lists under another name (crate::alias, e.g.
     // XAU = Hyperliquid xyz:GOLD) or whose same-name market is another asset is refused, never
     // sent to the wrong instrument
-    // ponytail: alias-aware order entry (HIP-3 asset ids, positions mapped back) not built yet
+    // ponytail: HIP-3 order entry (asset ids, margin and positions per dex) not built yet
     let base = symbol.strip_suffix("USDT").unwrap_or(symbol);
     match crate::alias::venue_base(ex, crate::Market::Perp, base) {
+        Some(b) if b.contains(':') => anyhow::bail!("{base} is a HIP-3 market on {ex:?} ({b}); order entry for these is not supported yet"),
         Some(b) if b.eq_ignore_ascii_case(base) => {}
         Some(b) => anyhow::bail!("{base} trades as {b} on {ex:?}; order entry for renamed markets is not supported yet"),
         None => anyhow::bail!("{ex:?}'s {base} is a different market from the one charted; not tradable here"),
@@ -1449,6 +1450,14 @@ mod tests {
         let other = Position { ex: Exchange::Bybit, ..pos(Side::Buy, 1.0) };
         assert_eq!(merge_snapshot(&[other], vec![blank(Side::Buy, 1.0)])[0].mark, 0.0);
         assert!(merge_snapshot(&[pos(Side::Buy, 1.0)], vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hip3_orders_are_refused() {
+        for s in ["XYZ:SP500USDT", "XAUUSDT"] {
+            let e = rules(Exchange::Hyperliquid, s).await.unwrap_err().to_string();
+            assert!(e.contains("HIP-3"), "{s}: {e}");
+        }
     }
 
     #[tokio::test]
