@@ -85,6 +85,8 @@ pub struct OrderPanel {
     /// leverage sheet open, with the value being chosen
     lev: Option<f64>,
     sheet: Option<TpSlSheet>,
+    /// the limit price as the panel filled it itself (`fill_price`)
+    auto_price: String,
     /// last symbol / venue / book click seen, to react to changes
     seen: (String, String, Option<(String, f64)>),
     /// set when the panel wants the settings dialog: 2 = trading, 3 = API keys
@@ -115,7 +117,7 @@ impl Default for OrderPanel {
             trigger: String::new(), trigger_last: false, stop_limit: false, callback: "1.0".into(), activation: String::new(),
             scaled_from: String::new(), scaled_to: String::new(), scaled_count: 5, scaled_skew: 0.0, scaled_post: true,
             twap_minutes: "15".into(), twap_slices: "10".into(), twap_slip: "10".into(), twap_limit: String::new(), twap_native: true, twap_random: false,
-            lev: None, sheet: None, seen: Default::default(), open_settings: None, open_transfer: None, preview: vec![], tick: None, flatten: None, qty_usdt: false, dial_price: false, dial_size: false, sent_ms: 0, last: None,
+            lev: None, sheet: None, auto_price: String::new(), seen: Default::default(), open_settings: None, open_transfer: None, preview: vec![], tick: None, flatten: None, qty_usdt: false, dial_price: false, dial_size: false, sent_ms: 0, last: None,
         }
     }
 }
@@ -470,16 +472,16 @@ impl OrderPanel {
         // react to a new symbol, venue or book click
         let click = st["book_click"].as_object().map(|c| (s(&c["ex"]).to_string(), c["px"].as_f64().unwrap_or(0.0)));
         if self.seen.0 != symbol {
-            self.price = bid.map(|b| px_str(b, tick)).unwrap_or_default();
+            self.price.clear();
             (self.qty, self.pct, self.tp, self.sl, self.error, self.last_pos) = (String::new(), 0.0, String::new(), String::new(), None, None);
         }
         if self.seen.1 != venue && ((self.kind == Kind::Stop && caps["stop"] != true) || (self.kind == Kind::Trailing && caps["trailing"] != true)) { self.kind = Kind::Limit; }
+        self.fill_price(self.seen.1 != venue, bid, tick);
         if click != self.seen.2 {
             if let Some((ex, px)) = &click { if *ex == venue { self.kind = Kind::Limit; self.bbo_on = false; self.price = px_str(*px, tick); } }
         }
         self.seen = (symbol.clone(), venue.clone(), click);
         if self.roe.is_none() { self.roe = Some(saved_roe(st)); }
-        if self.price.is_empty() { if let Some(b) = bid { self.price = px_str(b, tick); } }
         if !bbo_levels.contains(&self.bbo_level) { self.bbo_level = bbo_levels.first().copied().unwrap_or(1); }
 
         let use_bbo = self.kind == Kind::Limit && self.bbo_on && !bbo_levels.is_empty();
@@ -1136,6 +1138,12 @@ impl OrderPanel {
     pub(crate) fn waiting_confirm(&self) -> bool { self.ticket.is_some() || self.algo.is_some() || self.flatten.is_some() }
     pub(crate) fn closing(&self) -> bool { self.close }
 
+    /// An empty limit price takes the venue's bid; one filled that way and not edited follows a change of venue.
+    fn fill_price(&mut self, moved: bool, bid: Option<f64>, tick: Option<f64>) {
+        if moved && self.price == self.auto_price { self.price.clear(); }
+        if self.price.is_empty() && let Some(b) = bid { self.price = px_str(b, tick); self.auto_price = self.price.clone(); }
+    }
+
     /// A preview line dragged on the chart: that field takes the new price.
     pub(crate) fn set_preview(&mut self, field: &str, px: f64) {
         let v = px_str(px, self.tick);
@@ -1732,6 +1740,22 @@ mod tests {
         p.prefill_position(100.0, 95.0, 110.0, Some(2.0), &st(false));
         assert!(!p.tpsl_on && p.error.is_some());
         assert_eq!(p.qty, "2.000");
+    }
+
+    #[test]
+    fn unedited_limit_price_follows_the_venue() {
+        let mut p = OrderPanel::default();
+        p.fill_price(true, Some(3608.13), Some(0.01));
+        // the new venue's bid may arrive a frame later
+        p.fill_price(true, None, None);
+        assert_eq!(p.price, "");
+        p.fill_price(false, Some(3603.3), Some(0.1));
+        assert_eq!(p.price, "3603.3");
+        p.fill_price(false, Some(3604.0), Some(0.1));
+        assert_eq!(p.price, "3603.3");
+        p.price = "3500".into();
+        p.fill_price(true, Some(3608.13), Some(0.01));
+        assert_eq!(p.price, "3500");
     }
 
     #[test]

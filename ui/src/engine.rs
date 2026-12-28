@@ -1205,7 +1205,9 @@ impl Engine {
                 tick.tick().await;
                 // P3 too: a once-a-minute snapshot, never ahead of a chart; the core server's rows for its venues
                 let server = relay.lock().unwrap().tickers.clone();
-                let (t, f) = depth::ws::with_prio(depth::ws::Prio::P3, all_tickers(&server, &off)).await;
+                // nothing to show yet: a venue whose requests are held back (rate limited) must not hold back the others
+                let limit = if tickers.lock().unwrap().is_empty() { Duration::from_secs(8) } else { Duration::MAX };
+                let (t, f) = depth::ws::with_prio(depth::ws::Prio::P3, all_tickers(&server, &off, limit)).await;
                 if !t.is_empty() {
                     if let (Some(p), Ok(j)) = (&cache, serde_json::to_vec(&t)) { let _ = std::fs::write(p, j); }
                     *tickers.lock().unwrap() = t;
@@ -3040,6 +3042,14 @@ fn apply(a: &mut Account, ex: Exchange, ev: trade::AccEvent) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_stalled_venue_is_skipped() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ms = std::time::Duration::from_millis(10);
+        assert!(rt.block_on(super::unless(false, ms, std::future::pending::<anyhow::Result<()>>())).is_err());
+        assert_eq!(rt.block_on(super::unless(false, std::time::Duration::MAX, async { Ok(1) })).unwrap(), 1);
+    }
+
+    #[test]
     fn post_only_move_refused_where_it_would_take() {
         use depth::Side::{Buy, Sell};
         let bbo = Some((100.0, 101.0));
@@ -3562,7 +3572,9 @@ struct FromServer;
 impl std::fmt::Display for FromServer { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("from the core server") } }
 impl std::error::Error for FromServer {}
 
-async fn unless<T>(skip: bool, f: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> { if skip { Err(FromServer.into()) } else { f.await } }
+async fn unless<T>(skip: bool, limit: Duration, f: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    if skip { Err(FromServer.into()) } else { tokio::time::timeout(limit, f).await? }
+}
 
 fn log_fetch(e: &anyhow::Error, what: &str) { if !e.is::<FromServer>() { eprintln!("[tickers {what}] {e:#}") } }
 
@@ -3574,10 +3586,10 @@ fn server_covers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>,
 
 /// Every USDT/USDC-quoted base on the major venues (Binance futures + spot, Bybit linear, OKX swaps,
 /// Hyperliquid with its HIP-3 dexes, Bitget, Gate and MEXC perps), merged by base: price and 24h change from the first venue that lists it,
-/// quote volume and open interest summed. A venue that fails is skipped. In relay mode the core server's
+/// quote volume and open interest summed. A venue that fails, or is not read within `limit`, is skipped. In relay mode the core server's
 /// `Tickers` rows (`server`, from `relay::Status`) stand in for the REST reads of the venue-markets they cover: the
 /// server wins, those venues are not polled (what remains is tunneled REST at P3).
-async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, off: &std::collections::HashSet<Exchange>) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
+async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker>)>, off: &std::collections::HashSet<Exchange>, limit: Duration) -> (Vec<Ticker>, HashMap<(Exchange, String), VenueFunding>) {
     use depth::{num, ws};
     let ok = |b: &str| !b.is_empty() && !b.contains('_') && !b.contains('-') && b.is_ascii();
     let unify = depth::hunter::unify;
@@ -3587,8 +3599,8 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
     // a venue switched off in the status bar is never asked; one the server covers is read from its rows
     let have = |ex: Exchange, m: Market| off.contains(&ex) || server_covers(server, ex, m, now);
     // Binance: rates and next times for all perps; intervals other than 8h are listed in fundingInfo
-    let (pi, fi) = tokio::join!(unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/premiumIndex")),
-        unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/fundingInfo")));
+    let (pi, fi) = tokio::join!(unless(have(Exchange::Binance, Market::Perp), limit, ws::get_json("https://fapi.binance.com/fapi/v1/premiumIndex")),
+        unless(have(Exchange::Binance, Market::Perp), limit, ws::get_json("https://fapi.binance.com/fapi/v1/fundingInfo")));
     let mut bin_iv: HashMap<String, f64> = HashMap::new();
     if let Ok(v) = fi { for x in v.as_array().into_iter().flatten() { if let Some(s) = x["symbol"].as_str() { bin_iv.insert(s.into(), num(&x["fundingIntervalHours"])); } } }
     if let Ok(v) = pi {
@@ -3602,20 +3614,20 @@ async fn all_tickers(server: &HashMap<(Exchange, Market), (i64, Vec<ServerTicker
     // Binance spot is read here and shared with it
     let url = |s: Src| s.url();
     let (bf, bs, by, ox, hl, h3) = tokio::join!(
-        unless(have(Exchange::Binance, Market::Perp), ws::get_json("https://fapi.binance.com/fapi/v1/ticker/24hr")),
-        unless(have(Exchange::Binance, Market::Spot), shared(url(Src::BinanceSpot), 0, ws::get_json(url(Src::BinanceSpot)))),
-        unless(have(Exchange::Bybit, Market::Perp), shared(url(Src::BybitPerp), 90_000, ws::get_json(url(Src::BybitPerp)))),
-        unless(have(Exchange::Okx, Market::Perp), shared(url(Src::OkxPerp), 90_000, ws::get_json(url(Src::OkxPerp)))),
-        unless(have(Exchange::Hyperliquid, Market::Perp), shared(url(Src::HlPerp), 90_000, ws::post_json(url(Src::HlPerp), &hl_req))),
-        unless(have(Exchange::Hyperliquid, Market::Perp), shared("hyperliquid hip-3", 90_000, depth::ex::hyperliquid::hip3_ctxs())),
+        unless(have(Exchange::Binance, Market::Perp), limit, ws::get_json("https://fapi.binance.com/fapi/v1/ticker/24hr")),
+        unless(have(Exchange::Binance, Market::Spot), limit, shared(url(Src::BinanceSpot), 0, ws::get_json(url(Src::BinanceSpot)))),
+        unless(have(Exchange::Bybit, Market::Perp), limit, shared(url(Src::BybitPerp), 90_000, ws::get_json(url(Src::BybitPerp)))),
+        unless(have(Exchange::Okx, Market::Perp), limit, shared(url(Src::OkxPerp), 90_000, ws::get_json(url(Src::OkxPerp)))),
+        unless(have(Exchange::Hyperliquid, Market::Perp), limit, shared(url(Src::HlPerp), 90_000, ws::post_json(url(Src::HlPerp), &hl_req))),
+        unless(have(Exchange::Hyperliquid, Market::Perp), limit, shared("hyperliquid hip-3", 90_000, depth::ex::hyperliquid::hip3_ctxs())),
     );
     let (bg, gt, mx, oo, mm) = tokio::join!(
-        unless(have(Exchange::Bitget, Market::Perp), shared(url(Src::BitgetPerp), 90_000, ws::get_json(url(Src::BitgetPerp)))),
-        unless(off.contains(&Exchange::Gate), shared(url(Src::GatePerp), 90_000, ws::get_json(url(Src::GatePerp)))),
-        unless(off.contains(&Exchange::Mexc), shared(url(Src::MexcPerp), 90_000, ws::get_json(url(Src::MexcPerp)))),
-        unless(have(Exchange::Okx, Market::Perp), shared(url(Src::OkxOi), 90_000, ws::get_json(url(Src::OkxOi)))),
+        unless(have(Exchange::Bitget, Market::Perp), limit, shared(url(Src::BitgetPerp), 90_000, ws::get_json(url(Src::BitgetPerp)))),
+        unless(off.contains(&Exchange::Gate), limit, shared(url(Src::GatePerp), 90_000, ws::get_json(url(Src::GatePerp)))),
+        unless(off.contains(&Exchange::Mexc), limit, shared(url(Src::MexcPerp), 90_000, ws::get_json(url(Src::MexcPerp)))),
+        unless(have(Exchange::Okx, Market::Perp), limit, shared(url(Src::OkxOi), 90_000, ws::get_json(url(Src::OkxOi)))),
         // contract sizes (MEXC OI is in contracts): 2 MB, read once an hour
-        unless(off.contains(&Exchange::Mexc), shared(url(Src::MexcMeta), 3_600_000, ws::get_json(url(Src::MexcMeta)))),
+        unless(off.contains(&Exchange::Mexc), limit, shared(url(Src::MexcMeta), 3_600_000, ws::get_json(url(Src::MexcMeta)))),
     );
     // OKX oiCcy and MEXC contractSize per native symbol
     let okx_oi: HashMap<String, f64> = oo.iter().flat_map(|(_, v)| v["data"].as_array().cloned().unwrap_or_default())
