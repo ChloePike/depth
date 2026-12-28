@@ -303,6 +303,11 @@ fn side_str(ex: Exchange, s: Side) -> &'static str {
     match (ex, s) { (Exchange::Binance, Side::Buy) => "BUY", (Exchange::Binance, Side::Sell) => "SELL", (_, Side::Buy) => "Buy", (_, Side::Sell) => "Sell" }
 }
 
+/// The account's (taker, maker) rates on `ex` as the perp `symbol` charges them (Hyperliquid's HIP-3 markets differ).
+pub fn market_fees(ex: Exchange, symbol: &str, rates: (f64, f64)) -> (f64, f64) {
+    if ex == Exchange::Hyperliquid { hyperliquid::fees(symbol, rates) } else { rates }
+}
+
 /// Native perp symbol for a base asset on a tradable venue (both use BASEUSDT).
 pub fn symbol(base: &str) -> String { format!("{}USDT", base.to_uppercase()) }
 

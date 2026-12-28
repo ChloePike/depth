@@ -44,7 +44,8 @@ reach stays red in the status bar; the others keep working.
   MEXC `UKOIL`, `AAPLSTOCK`…) and aggregates them. A venue whose same-name market is a different
   asset (another currency, another scale) is left out. Hyperliquid's HIP-3 markets with no counterpart
   elsewhere are in the list under their own name (`xyz:SP500`, `io:OAI`). Orders on
-  HIP-3 markets need USDC on that dex, or a unified account; Depth never moves funds between dexes.
+  HIP-3 markets need USDC on that dex, or a unified account; Depth never moves funds between dexes. Their
+  fees are your Hyperliquid rates (Settings → Trading) scaled the way each market charges them.
 - **Market**: Spot / Margin / Perpetual / Options (⌘1–⌘4).
 - **Venues**: click a venue in the status bar to disconnect it; only that venue's connections close.
   Latency: green < 150 ms, orange < 400 ms, red above.

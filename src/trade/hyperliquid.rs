@@ -36,8 +36,9 @@ async fn info(body: Value) -> Result<Value> { ws::post_json(&format!("{}/info", 
 // ---------------------------------------------------------------- meta: symbol -> asset
 
 /// `id`: what actions call the asset: the index in the main dex's universe, 100000 + dex * 10000 + index on HIP-3 dexes.
+/// `fee`: what a HIP-3 market multiplies the account's rates by, (deployer's part, growth mode).
 #[derive(Clone)]
-struct Asset { coin: String, id: u32, sz_dec: u32, usdc: bool }
+struct Asset { coin: String, id: u32, sz_dec: u32, usdc: bool, fee: (f64, f64) }
 
 /// "xyz" of "xyz:GOLD", "" on the main dex.
 fn dex_of(coin: &str) -> &str { coin.split_once(':').map_or("", |c| c.0) }
@@ -53,8 +54,11 @@ fn parse_meta(metas: &Value) -> Meta {
         for (i, u) in dex["universe"].as_array().into_iter().flatten().enumerate() {
             let (Some(coin), Some(sz)) = (u["name"].as_str(), u["szDecimals"].as_u64()) else { continue };
             let id = if d == 0 { i } else { 100_000 + d * 10_000 + i } as u32;
+            // docs "Fees", formula for developers: deployerFeeScale s costs 1 + s below 1, 2s from 1 on
+            let s = crate::opt_num(&u["deployerFeeScale"]).unwrap_or(1.0);
+            let fee = if d == 0 { (1.0, 1.0) } else { (if s < 1.0 { 1.0 + s } else { 2.0 * s }, if u["growthMode"] == "enabled" { 0.1 } else { 1.0 }) };
             // or_insert: a later dex whose name differs only in case never takes over an older one's symbols
-            m.assets.entry(base_sym(coin)).or_insert(Asset { coin: coin.into(), id, sz_dec: sz as u32, usdc: dex["collateralToken"].as_u64().unwrap_or(0) == 0 });
+            m.assets.entry(base_sym(coin)).or_insert(Asset { coin: coin.into(), id, sz_dec: sz as u32, usdc: dex["collateralToken"].as_u64().unwrap_or(0) == 0, fee });
             let name = dex_of(coin);
             // testnet has over 200 live dexes; the app only shows mainnet's markets
             if d > 0 && u["isDelisted"] != true && !m.dexs.iter().any(|x| x == name) && (!testnet() || crate::alias::has_dex(name)) { m.dexs.push(name.into()); }
@@ -85,6 +89,15 @@ async fn asset(symbol: &str) -> Result<Asset> {
     if let Some(a) = meta(i64::MAX).await?.assets.get(&base) { return Ok(a.clone()); }
     // a listing newer than the copy
     meta(10_000).await?.assets.get(&base).cloned().ok_or_else(|| anyhow!("hyperliquid: no perp {base}"))
+}
+
+/// The account's (taker, maker) rates as `symbol` charges them; a maker rebate takes no part of the deployer's.
+/// Unscaled until the metadata is loaded, which `rules` does before anything can be ordered.
+pub fn fees(symbol: &str, (taker, maker): (f64, f64)) -> (f64, f64) {
+    META.lock().unwrap().as_ref().and_then(|m| m.assets.get(&base_of(symbol)).map(|a| scaled(a.fee, (taker, maker)))).unwrap_or((taker, maker))
+}
+fn scaled((deployer, growth): (f64, f64), (taker, maker): (f64, f64)) -> (f64, f64) {
+    (taker * deployer * growth, maker * growth * if maker > 0.0 { deployer } else { 1.0 })
 }
 
 /// One account query on the main dex ("") and on every live HIP-3 dex; all of them or an error.
@@ -503,7 +516,7 @@ mod tests {
 
     #[test]
     fn modify_post_only() {
-        let a = Asset { coin: "BTC".into(), id: 3, sz_dec: 5, usdc: true };
+        let a = Asset { coin: "BTC".into(), id: 3, sz_dec: 5, usdc: true, fee: (1.0, 1.0) };
         let o = OpenOrder { ex: Exchange::Hyperliquid, symbol: "BTCUSDT".into(), id: "12345".into(), side: Side::Sell, price: 100_000.0, qty: 0.01, filled: 0.004,
             kind: "Limit".into(), tif: "Alo".into(), reduce_only: true, ts: 0, pos: None, client_id: None, trigger: None };
         let v = serde_json::to_value(modify_action(&o, &a, "101000.0", "0.02").unwrap()).unwrap();
@@ -532,7 +545,7 @@ mod tests {
 
     #[test]
     fn orders_from_intent() {
-        let a = Asset { coin: "BTC".into(), id: 0, sz_dec: 5, usdc: true };
+        let a = Asset { coin: "BTC".into(), id: 0, sz_dec: 5, usdc: true, fee: (1.0, 1.0) };
         let req = |pos, close, kind| OrderReq { symbol: "BTCUSDT".into(), pos, close, kind, qty: 0.001, client_id: None, attach: None };
         let w = order_wire(&req(Side::Buy, false, Kind::Market), &a, 100_000.0).unwrap();
         assert_eq!((w.b, w.p.as_str(), w.s.as_str(), w.r, w.t.limit.tif), (true, "105000", "0.001", false, "Ioc"));
@@ -568,6 +581,20 @@ mod tests {
         assert!(!m.dexs.contains(&"old".to_string()) && m.dexs.contains(&"xyz".to_string()));
         // a symbol read from the account finds its own asset again
         for a in m.assets.values().filter(|a| a.coin != "XYZ:SP500") { assert_eq!(m.assets[&base_of(&unified(&a.coin))].id, a.id, "{}", a.coin); }
+    }
+
+    #[test]
+    fn hip3_fees() {
+        let m = parse_meta(&json!([{"universe": [{"name": "BTC", "szDecimals": 5}]}, {"universe": [
+            {"name": "xyz:GOLD", "szDecimals": 4, "deployerFeeScale": "1.0"}, {"name": "xyz:SP500", "szDecimals": 3, "deployerFeeScale": "1.0", "growthMode": "enabled"},
+            {"name": "xyz:A", "szDecimals": 3, "deployerFeeScale": "0.5"}]}]));
+        let fee = |base: &str, r: (f64, f64)| { let (t, m) = scaled(m.assets[base].fee, r); ((t * 1e8).round(), (m * 1e8).round()) };
+        let tier0 = (0.00045, 0.00015);
+        assert_eq!(fee("BTC", tier0), (45_000.0, 15_000.0));
+        // 0.09% taker is what testnet charged on xyz:GOLD
+        assert_eq!(fee("XAU", tier0), (90_000.0, 30_000.0));
+        assert_eq!((fee("XYZ:SP500", tier0), fee("XYZ:A", tier0)), ((9_000.0, 3_000.0), (67_500.0, 22_500.0)));
+        assert_eq!(fee("XAU", (0.00045, -0.00001)), (90_000.0, -1_000.0));
     }
 
     #[test]
