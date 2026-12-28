@@ -563,11 +563,12 @@ impl OrderPanel {
             // size in the coin or in USDT: the unit button switches and converts what is typed
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let (r, e) = ui.allocate_ui(egui::vec2(ui.available_width() - 60.0, H), |ui| kit::field(ui, l("Size"), &mut self.qty, "", "qty", false)).inner;
+                let unit = format!("{} ⇄", if self.qty_usdt { "USDT" } else { super::theme::coin_name(&base) });
+                let w = (ui.painter().layout_no_wrap(unit.clone(), prop_m(12.5), fg()).size().x + 14.0).max(54.0);
+                let (r, e) = ui.allocate_ui(egui::vec2(ui.available_width() - w - 6.0, H), |ui| kit::field(ui, l("Size"), &mut self.qty, "", "qty", false)).inner;
                 enter |= e;
                 if r.changed() { self.pct = if max_qty > 0.0 { (self.base_qty(ref_px, step) / max_qty).min(1.0) as f32 } else { 0.0 }; }
-                let unit = if self.qty_usdt { "USDT".to_string() } else { base.clone() };
-                if kit::button(ui, &format!("{unit} ⇄"), Look::Secondary, H, Some(f32::INFINITY), true).on_hover_text(l("Size in the coin or in USDT")).clicked() {
+                if kit::button(ui, &unit, Look::Secondary, H, Some(f32::INFINITY), true).on_hover_text(l("Size in the coin or in USDT")).clicked() {
                     let b = self.base_qty(ref_px, step);
                     self.qty_usdt = !self.qty_usdt;
                     self.qty = if b > 0.0 { self.qty_text(b, ref_px, step) } else { String::new() };

@@ -326,7 +326,7 @@ pub async fn balance(k: &Keys) -> Result<Balance> {
     // Portfolio Margin (/papi/v1/account) vs USD-M (/fapi/v3/account) field names
     Ok(if v.get("accountEquity").is_some() {
         Balance { equity: n(&v["accountEquity"]), available: n(&v["totalAvailableBalance"]), uni_mmr: crate::opt_num(&v["uniMMR"]), mm_rate: None,
-            maint_margin: crate::opt_num(&v["accountMaintMargin"]), adj_equity: crate::opt_num(&v["actualEquity"]) }
+            maint_margin: crate::opt_num(&v["accountMaintMargin"]), adj_equity: crate::opt_num(&v["actualEquity"]), dexs: vec![] }
     } else {
         Balance { equity: n(&v["totalMarginBalance"]), available: n(&v["availableBalance"]), ..Default::default() }
     })

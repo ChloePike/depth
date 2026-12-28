@@ -283,10 +283,29 @@ pub struct Balance {
     pub maint_margin: Option<f64>,
     /// Binance PM actualEquity (collateral after haircuts) / Bybit totalMarginBalance
     pub adj_equity: Option<f64>,
+    /// Hyperliquid accounts with a balance per dex: (HIP-3 dex, free margin there); `available` is the main dex's
+    pub dexs: Vec<(String, f64)>,
+}
+
+impl Balance {
+    /// Margin free for an order on `symbol`.
+    pub fn available_for(&self, ex: Exchange, symbol: &str) -> f64 {
+        if self.dexs.is_empty() { return self.available; }
+        let b = crate::alias::venue_base(ex, crate::Market::Perp, symbol.strip_suffix("USDT").unwrap_or(symbol)).unwrap_or_default();
+        match b.split_once(':') {
+            Some((d, _)) if !d.is_empty() => self.dexs.iter().find(|x| x.0.eq_ignore_ascii_case(d)).map_or(0.0, |x| x.1),
+            _ => self.available,
+        }
+    }
 }
 
 fn side_str(ex: Exchange, s: Side) -> &'static str {
     match (ex, s) { (Exchange::Binance, Side::Buy) => "BUY", (Exchange::Binance, Side::Sell) => "SELL", (_, Side::Buy) => "Buy", (_, Side::Sell) => "Sell" }
+}
+
+/// The account's (taker, maker) rates on `ex` as the perp `symbol` charges them (Hyperliquid's HIP-3 markets differ).
+pub fn market_fees(ex: Exchange, symbol: &str, rates: (f64, f64)) -> (f64, f64) {
+    if ex == Exchange::Hyperliquid { hyperliquid::fees(symbol, rates) } else { rates }
 }
 
 /// Native perp symbol for a base asset on a tradable venue (both use BASEUSDT).
@@ -324,13 +343,12 @@ where F: FnMut(Option<String>) -> Fut, Fut: std::future::Future<Output = Result<
 
 pub async fn rules(ex: Exchange, symbol: &str) -> Result<Rules> {
     // every order starts here: a market this venue lists under another name (crate::alias, e.g.
-    // XAU = Hyperliquid xyz:GOLD) or whose same-name market is another asset is refused, never
+    // BZ = Lighter BRENTOIL) or whose same-name market is another asset is refused, never
     // sent to the wrong instrument
-    // ponytail: HIP-3 order entry (asset ids, margin and positions per dex) not built yet
     let base = symbol.strip_suffix("USDT").unwrap_or(symbol);
     match crate::alias::venue_base(ex, crate::Market::Perp, base) {
-        Some(b) if b.contains(':') => anyhow::bail!("{base} is a HIP-3 market on {ex:?} ({b}); order entry for these is not supported yet"),
-        Some(b) if b.eq_ignore_ascii_case(base) => {}
+        // a HIP-3 market: trade::hyperliquid resolves the symbol to its asset
+        Some(b) if b.contains(':') || b.eq_ignore_ascii_case(base) => {}
         Some(b) => anyhow::bail!("{base} trades as {b} on {ex:?}; order entry for renamed markets is not supported yet"),
         None => anyhow::bail!("{ex:?}'s {base} is a different market from the one charted; not tradable here"),
     }
@@ -646,8 +664,8 @@ pub async fn can_trade(ex: Exchange, k: &Keys) -> Result<Option<bool>> {
 }
 
 /// Venues whose resting limit orders `amend` changes with one amend request: Bybit linear and (unified account) spot;
-/// Binance USD-M, OKX, Gate, Hyperliquid perps (same id); Bitget perps (its modify re-creates the order under a new id,
-/// see `amends`). The others, Binance spot included (one cancelReplace there, `replace_order`), are cancel + new.
+/// Binance USD-M, OKX, Gate perps (same id); Hyperliquid and Bitget perps (their modify re-creates the order under a
+/// new id; Bitget: see `amends`). The others, Binance spot included (one cancelReplace there, `replace_order`), are cancel + new.
 pub fn can_amend(ex: Exchange, spot: bool) -> bool {
     ex == Exchange::Bybit || (!spot && matches!(ex, Exchange::Binance | Exchange::Okx | Exchange::Gate | Exchange::Hyperliquid | Exchange::Bitget))
 }
@@ -694,7 +712,7 @@ pub fn amend_checked(o: &OpenOrder, price: f64, qty: f64, r: &Rules) -> Result<(
     Ok((px, q))
 }
 
-/// Change a resting limit order in place, keeping its id: `price` and `qty` (the new TOTAL size, its
+/// Change a resting limit order in place (`can_amend`: which venues keep its id): `price` and `qty` (the new TOTAL size, its
 /// filled part included) as `amend_checked` puts them on the grid. `spot`: a spot row (Bybit only).
 pub async fn amend(ex: Exchange, k: &Keys, o: &OpenOrder, spot: bool, price: f64, qty: f64, r: &Rules) -> Result<()> {
     if k.demo { return crate::demo::amend(o, if spot { crate::Market::Spot } else { crate::Market::Perp }, price, qty, r); }
@@ -1453,10 +1471,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hip3_orders_are_refused() {
-        for s in ["XYZ:SP500USDT", "XAUUSDT"] {
-            let e = rules(Exchange::Hyperliquid, s).await.unwrap_err().to_string();
-            assert!(e.contains("HIP-3"), "{s}: {e}");
+    async fn markets_of_another_asset_are_refused() {
+        // refused before any request: another venue's name for BZ, a HIP-3 market elsewhere, the stock PURR on Hyperliquid
+        for (ex, s) in [(Exchange::Lighter, "BZUSDT"), (Exchange::Binance, "XYZ:SP500USDT"), (Exchange::Hyperliquid, "PURRUSDT")] {
+            let e = rules(ex, s).await.unwrap_err().to_string();
+            assert!(e.contains("not supported yet") || e.contains("not tradable here"), "{ex:?} {s}: {e}");
         }
     }
 

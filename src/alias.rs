@@ -1487,6 +1487,9 @@ pub fn venue_base(ex: Exchange, market: Market, base: &str) -> Option<String> {
     }
 }
 
+/// Whether the table has a market of this HIP-3 dex.
+pub fn has_dex(dex: &str) -> bool { PERP.iter().any(|(_, _, n)| n.and_then(|n| n.split_once(':')).is_some_and(|(d, _)| d == dex)) }
+
 /// The unified base for a venue's own perp base (e.g. Hyperliquid "xyz:GOLD" -> "XAU").
 pub fn unified_base(ex: Exchange, native: &str) -> String {
     PERP.iter().find(|(_, e, n)| *e == ex && n.is_some_and(|n| n.eq_ignore_ascii_case(native))).map_or_else(|| native.to_string(), |(b, _, _)| b.to_string())

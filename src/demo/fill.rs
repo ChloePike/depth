@@ -159,7 +159,8 @@ impl Sim {
 
     /// Records `o`'s executions, one per level, at the taker or maker fee.
     fn fill(&mut self, o: &DemoOrder, levels: &[(f64, f64)], maker: bool, now: i64) {
-        let rate = if maker { self.fee(o.ex).1 } else { self.fee(o.ex).0 };
+        let fee = if o.market == Market::Perp { trade::market_fees(o.ex, &o.req.symbol, self.fee(o.ex)) } else { self.fee(o.ex) };
+        let rate = if maker { fee.1 } else { fee.0 };
         for &(px, qty) in levels {
             self.record(now, EvKind::Fill { order: o.id.clone(), ex: o.ex, market: o.market, symbol: o.req.symbol.clone(), side: o.req.side(), pos: o.req.pos, px, qty, fee: px * qty * rate });
         }

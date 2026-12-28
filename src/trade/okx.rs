@@ -233,7 +233,7 @@ fn balance_of(a: &Value) -> Option<Balance> {
     // liquidation when adjEq <= mmr: mmr / adjEq is 0..1 like Bybit's accountMMRate; 0 once nothing is held
     // (None would keep the last position's rate on screen)
     let (mmr, adj) = (z(&a["mmr"]), z(&a["adjEq"]));
-    Some(Balance { equity: z(&a["totalEq"]), available, uni_mmr: None, mm_rate: (adj > 0.0).then(|| mmr / adj), maint_margin: Some(mmr), adj_equity: (adj > 0.0).then_some(adj) })
+    Some(Balance { equity: z(&a["totalEq"]), available, uni_mmr: None, mm_rate: (adj > 0.0).then(|| mmr / adj), maint_margin: Some(mmr), adj_equity: (adj > 0.0).then_some(adj), dexs: vec![] })
 }
 
 /// Contract sizes for positions / orders on symbols never passed to `rules`.

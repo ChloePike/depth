@@ -69,12 +69,12 @@ impl App {
         let rules = acc.rules.get(&key).copied();
         let bal = acc.balances.get(&ex).cloned();
         let mode_s = mode.map(|m| if m == trade::Mode::Hedge { "hedge" } else { "oneway" });
-        let (fee_t, fee_m) = super::settings::fee(ex);
+        let (fee_t, fee_m) = trade::market_fees(ex, &symbol, super::settings::fee(ex));
         let trade_v = json!({
             // a simulated venue needs no "untested" warning
             "venue": ex_name(ex), "symbol": symbol, "has_key": has_key, "verified": trade::VERIFIED.contains(&ex) || depth::demo::on(), "demo": depth::demo::on(),
             "mode": mode_s, "lev": acc.levs.get(&key),
-            "available": bal.as_ref().map(|b| b.available), "equity": bal.as_ref().map(|b| b.equity),
+            "available": bal.as_ref().map(|b| b.available_for(ex, &symbol)), "equity": bal.as_ref().map(|b| b.equity),
             "uni_mmr": bal.as_ref().and_then(|b| b.uni_mmr), "mm_rate": bal.as_ref().and_then(|b| b.mm_rate),
             "bid": bbo.map(|b| b.0), "ask": bbo.map(|b| b.1),
             "max_lev": acc.max_levs.get(&key), "tick": rules.map(|r| r.tick), "step": rules.map(|r| r.step), "min_qty": rules.map(|r| r.min_qty), "min_notional": rules.map(|r| r.min_notional),
@@ -139,7 +139,7 @@ impl App {
             })
         }).collect();
         let mut balances: Vec<Value> = acc.balances.iter().map(|(e, b)| json!({
-            "ex": ex_name(*e), "equity": b.equity, "available": b.available, "uni_mmr": b.uni_mmr, "mm_rate": b.mm_rate, "maint_margin": b.maint_margin, "adj_equity": b.adj_equity,
+            "ex": ex_name(*e), "equity": b.equity, "available": b.available + b.dexs.iter().map(|d| d.1).sum::<f64>(), "uni_mmr": b.uni_mmr, "mm_rate": b.mm_rate, "maint_margin": b.maint_margin, "adj_equity": b.adj_equity,
         })).collect();
         balances.sort_by(|a, b| a["ex"].as_str().cmp(&b["ex"].as_str()));
         let algos: Vec<Value> = acc.algos.iter().rev().map(|j| json!({
@@ -397,10 +397,12 @@ impl App {
                 }).collect();
                 rows.sort_by(|x, y| y["vol_usd"].as_f64().unwrap_or(0.0).total_cmp(&x["vol_usd"].as_f64().unwrap_or(0.0)));
                 // executable cross: same quote only, fresh books only, net of both taker fees
+                let sym = trade::symbol(&self.eng.base);
+                let taker = |e| { let r = super::settings::fee(e); if m == Market::Perp { trade::market_fees(e, &sym, r).0 } else { r.0 } };
                 let tops: Vec<depth::quant::Top> = rows.iter().filter(|r| r["stale"] == false).filter_map(|r| {
                     let ex = r["ex"].as_str()?;
                     Some(depth::quant::Top { ex, quote: r["quote"].as_str()?, bid: r["bid"].as_f64()?, ask: r["ask"].as_f64()?,
-                        taker: Exchange::parse(ex).map(|e| super::settings::fee(e).0).unwrap_or(0.0005) })
+                        taker: Exchange::parse(ex).map(taker).unwrap_or(0.0005) })
                 }).collect();
                 let arb = depth::quant::best_cross(&tops).map(|(i, j, gross, net)| json!({
                     "buy": tops[i].ex, "sell": tops[j].ex, "ask": tops[i].ask, "bid": tops[j].bid, "quote": tops[i].quote, "gross_bps": gross, "net_bps": net}));
@@ -530,7 +532,7 @@ impl App {
         let sym = &req.symbol;
         let mut snap = route::AcctSnap::default();
         for (&e, _) in acc.keys.iter() {
-            if let Some(b) = acc.balances.get(&e) { snap.available.insert(e, b.available); }
+            if let Some(b) = acc.balances.get(&e) { snap.available.insert(e, b.available_for(e, sym)); }
             if let Some(l) = acc.levs.get(&(e, sym.clone())) { snap.lev.insert(e, *l); }
             if let Some(r) = acc.rules.get(&(e, sym.clone())) { snap.rules.insert(e, *r); }
             if let Some(m) = acc.modes.get(&(e, sym.clone())).copied().flatten() { snap.mode.insert(e, m); }
@@ -544,7 +546,7 @@ impl App {
         // conditional and trailing orders wait on one venue: never split or routed elsewhere
         if matches!(req.kind, Kind::Stop { .. } | Kind::Trailing { .. }) { policy.smart = false; }
         if let Some(e) = fixed { (policy.smart, policy.fixed) = (false, e); } else if !policy.smart { policy.fixed = self.trade.ex; }
-        for e in trade::TRADABLE { let (t, m) = super::settings::fee(e); policy.fees.insert(e, (t, m)); }
+        for e in trade::TRADABLE { policy.fees.insert(e, trade::market_fees(e, sym, super::settings::fee(e))); }
         // staleness is judged on local receive time of the last book/BBO (v.ts follows every event, incl. polled
         // long/short rows stamped minutes back)
         // plan ids (and so the legs' client ids) never repeat, even for plans made in the same millisecond

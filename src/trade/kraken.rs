@@ -163,7 +163,7 @@ fn flex_balance(f: &Value) -> Balance {
     let g = |camel: &str, snake: &str| crate::opt_num(&f[camel]).or(crate::opt_num(&f[snake]));
     let (maint, eq) = (g("maintenanceMargin", "maintenance_margin"), g("marginEquity", "margin_equity"));
     Balance { equity: g("portfolioValue", "portfolio_value").unwrap_or(0.0), available: g("availableMargin", "available_margin").unwrap_or(0.0), uni_mmr: None,
-        mm_rate: maint.zip(eq).filter(|(_, e)| *e > 0.0).map(|(m, e)| m / e), maint_margin: maint, adj_equity: None }
+        mm_rate: maint.zip(eq).filter(|(_, e)| *e > 0.0).map(|(m, e)| m / e), maint_margin: maint, adj_equity: None, dexs: vec![] }
 }
 
 pub async fn balance(k: &Keys) -> Result<Balance> {

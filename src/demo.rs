@@ -365,7 +365,7 @@ impl Sim {
     pub fn balance(&self) -> Balance {
         let (equity, mm) = (self.equity(), self.maint());
         let mm_rate = if mm == 0.0 { 0.0 } else if equity > 0.0 { mm / equity } else { 1.0 };
-        Balance { equity, available: self.available().max(0.0), uni_mmr: None, mm_rate: Some(mm_rate), maint_margin: Some(mm), adj_equity: None }
+        Balance { equity, available: self.available().max(0.0), uni_mmr: None, mm_rate: Some(mm_rate), maint_margin: Some(mm), adj_equity: None, dexs: vec![] }
     }
 
     /// Positions on `ex`, always with a liquidation price.

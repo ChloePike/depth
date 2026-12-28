@@ -241,16 +241,19 @@ pub fn preload_coins(ctx: &egui::Context, syms: impl IntoIterator<Item = String>
     let mut g = COINS.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     for s in syms {
-        let s = s.rsplit(':').next().unwrap_or(&s).to_string();
+        let s = coin_name(&s).to_string();
         if m.contains_key(&s) { continue; }
         m.insert(s.clone(), Coin::Queued);
         let _ = coin_fetcher().send((s, ctx.clone(), false));
     }
 }
 
+/// The coin without its HIP-3 dex, for logos and narrow labels: "SP500" of "XYZ:SP500".
+pub fn coin_name(base: &str) -> &str { base.rsplit(':').next().unwrap_or(base) }
+
 /// Paint a coin logo (base asset, e.g. "BTC") as a circle; a lettered disc until/unless it loads.
 pub fn coin_icon(ui: &egui::Ui, sym: &str, rect: Rect) {
-    let sym = sym.rsplit(':').next().unwrap_or(sym);
+    let sym = coin_name(sym);
     let tex = {
         let mut g = COINS.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);

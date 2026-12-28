@@ -1109,7 +1109,19 @@ impl Agg {
     }
 
     /// Set the USD value of one unit of `quote` (fed from a live USDT/USD book).
-    pub fn set_fx(&mut self, quote: &'static str, usd: f64) { if usd.is_finite() && usd > 0.0 { self.fx.insert(quote, usd); } }
+    pub fn set_fx(&mut self, quote: &'static str, usd: f64) {
+        if !(usd.is_finite() && usd > 0.0) || self.fx.insert(quote, usd).is_some() { return }
+        // history joined before the first rate was converted at 1.0: a step against the live price.
+        // Rounds still loading are left to their own `finish_history`.
+        if !self.seeded.is_empty() && self.pending.is_empty() {
+            for (_, s) in self.series.iter_mut().filter(|((_, m), _)| *m == Market::Perp) { s.bars.iter_mut().for_each(|b| b.basis_bps = None); }
+            self.finish_history();
+        }
+        for tf in self.tf.iter().filter(|(_, s)| !s.agg.is_empty()).map(|(tf, _)| *tf).collect::<Vec<_>>() {
+            for (_, bars) in self.tf.get_mut(&tf).into_iter().flat_map(|s| s.venues.iter_mut()) { bars.iter_mut().for_each(|b| b.basis_bps = None); }
+            self.finish_history_tf(tf);
+        }
+    }
 
     /// Multiplier that converts a venue's native prices to USDT, the unit of every cross-venue view
     /// (the UI quotes BASE/USDT and most volume is USDT, so the index lines up with USDT trades).
@@ -1992,6 +2004,31 @@ mod tests {
         assert_eq!(a.usdt(Exchange::Binance, Market::Perp), 1.0);
         assert!((a.usdt(Exchange::Kraken, Market::Perp) - 1.0 / 0.9995).abs() < 1e-12);
         assert_eq!(quote_of(Exchange::Deribit, Market::Perp), "USD");
+    }
+
+    #[test]
+    fn first_rate_converts_the_history_loaded_before_it() {
+        let mut a = Agg::default();
+        let h = History { klines: (0..3).map(|i| Kline { t: 60_000_000 + i * BAR_MS, o: 100.0, h: 101.0, l: 99.0, c: 100.0, vol: 1.0, buy: None }).collect(), ..Default::default() };
+        for (ex, market) in [(Exchange::Hyperliquid, Market::Perp), (Exchange::Binance, Market::Spot)] {
+            a.load_history(ex, market, &h);
+            a.load_history_tf(ex, market, 5, &h);
+        }
+        a.finish_history();
+        a.finish_history_tf(5);
+        a.set_fx("USDT", 0.999);
+        let want = 100.0 / 0.999;
+        let ok = |b: &Bar| (b.c - want).abs() < 1e-9 && (b.basis_bps.unwrap() - (want / 100.0 - 1.0) * 1e4).abs() < 1e-6;
+        assert!(a.series[&(None, Market::Perp)].bars.iter().all(ok));
+        assert!(a.tf[&5].agg[&Market::Perp].iter().all(ok));
+        assert_eq!(a.series[&(Some(Exchange::Hyperliquid), Market::Perp)].bars[0].c, 100.0);
+
+        // a round still loading is not joined early
+        let mut a = Agg::default();
+        a.expect_history(Exchange::Binance, Market::Spot);
+        a.load_history(Exchange::Hyperliquid, Market::Perp, &h);
+        a.set_fx("USDT", 0.999);
+        assert!(!a.series.contains_key(&(None, Market::Perp)));
     }
 
     #[test]

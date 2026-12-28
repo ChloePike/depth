@@ -315,7 +315,7 @@ pub async fn order_by_client_id(k: &Keys, symbol: &str, cid: &str) -> Result<Opt
 /// Unified account totals from a wallet row (REST `wallet-balance` list[0] and the `wallet` push share the fields).
 fn balance_of(a: &Value) -> Balance {
     Balance { equity: n(&a["totalEquity"]), available: n(&a["totalAvailableBalance"]), uni_mmr: None, mm_rate: crate::opt_num(&a["accountMMRate"]),
-        maint_margin: crate::opt_num(&a["totalMaintenanceMargin"]), adj_equity: crate::opt_num(&a["totalMarginBalance"]) }
+        maint_margin: crate::opt_num(&a["totalMaintenanceMargin"]), adj_equity: crate::opt_num(&a["totalMarginBalance"]), dexs: vec![] }
 }
 
 pub async fn balance(k: &Keys) -> Result<Balance> {
