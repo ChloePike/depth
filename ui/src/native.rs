@@ -74,7 +74,7 @@ impl App {
             // a simulated venue needs no "untested" warning
             "venue": ex_name(ex), "symbol": symbol, "has_key": has_key, "verified": trade::VERIFIED.contains(&ex) || depth::demo::on(), "demo": depth::demo::on(),
             "mode": mode_s, "lev": acc.levs.get(&key),
-            "available": bal.as_ref().map(|b| b.available), "equity": bal.as_ref().map(|b| b.equity),
+            "available": bal.as_ref().map(|b| b.available_for(ex, &symbol)), "equity": bal.as_ref().map(|b| b.equity),
             "uni_mmr": bal.as_ref().and_then(|b| b.uni_mmr), "mm_rate": bal.as_ref().and_then(|b| b.mm_rate),
             "bid": bbo.map(|b| b.0), "ask": bbo.map(|b| b.1),
             "max_lev": acc.max_levs.get(&key), "tick": rules.map(|r| r.tick), "step": rules.map(|r| r.step), "min_qty": rules.map(|r| r.min_qty), "min_notional": rules.map(|r| r.min_notional),
@@ -139,7 +139,7 @@ impl App {
             })
         }).collect();
         let mut balances: Vec<Value> = acc.balances.iter().map(|(e, b)| json!({
-            "ex": ex_name(*e), "equity": b.equity, "available": b.available, "uni_mmr": b.uni_mmr, "mm_rate": b.mm_rate, "maint_margin": b.maint_margin, "adj_equity": b.adj_equity,
+            "ex": ex_name(*e), "equity": b.equity, "available": b.available + b.dexs.iter().map(|d| d.1).sum::<f64>(), "uni_mmr": b.uni_mmr, "mm_rate": b.mm_rate, "maint_margin": b.maint_margin, "adj_equity": b.adj_equity,
         })).collect();
         balances.sort_by(|a, b| a["ex"].as_str().cmp(&b["ex"].as_str()));
         let algos: Vec<Value> = acc.algos.iter().rev().map(|j| json!({
@@ -530,7 +530,7 @@ impl App {
         let sym = &req.symbol;
         let mut snap = route::AcctSnap::default();
         for (&e, _) in acc.keys.iter() {
-            if let Some(b) = acc.balances.get(&e) { snap.available.insert(e, b.available); }
+            if let Some(b) = acc.balances.get(&e) { snap.available.insert(e, b.available_for(e, sym)); }
             if let Some(l) = acc.levs.get(&(e, sym.clone())) { snap.lev.insert(e, *l); }
             if let Some(r) = acc.rules.get(&(e, sym.clone())) { snap.rules.insert(e, *r); }
             if let Some(m) = acc.modes.get(&(e, sym.clone())).copied().flatten() { snap.mode.insert(e, m); }

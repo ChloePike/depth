@@ -3004,6 +3004,7 @@ fn apply(a: &mut Account, ex: Exchange, ev: trade::AccEvent) -> bool {
             b.mm_rate = w.mm_rate.or(b.mm_rate);
             b.maint_margin = w.maint_margin.or(b.maint_margin);
             b.adj_equity = w.adj_equity.or(b.adj_equity);
+            b.dexs = w.dexs;
             true
         }
         E::Down => { depth::sys::append_log("trade.log", &format!("{ex:?} account stream down\n")); false }
@@ -3539,7 +3540,7 @@ mod tests {
     fn wallet_push_keeps_risk_fields_it_omits() {
         let mut a = Account::default();
         let ex = Exchange::Bybit;
-        let full = trade::Balance { equity: 1000.0, available: 800.0, uni_mmr: Some(3.0), mm_rate: Some(0.05), maint_margin: Some(50.0), adj_equity: Some(990.0) };
+        let full = trade::Balance { equity: 1000.0, available: 800.0, uni_mmr: Some(3.0), mm_rate: Some(0.05), maint_margin: Some(50.0), adj_equity: Some(990.0), dexs: vec![] };
         apply(&mut a, ex, E::Wallet(full));
         // a push with totals only: equity / available replace, the risk fields stay
         apply(&mut a, ex, E::Wallet(trade::Balance { equity: 900.0, available: 700.0, ..Default::default() }));

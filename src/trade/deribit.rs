@@ -186,7 +186,7 @@ pub(super) fn fold<'a>(rows: impl IntoIterator<Item = &'a Value>, usd: impl Fn(&
     if let Some(r) = rows.iter().find(|r| crate::opt_num(&r["total_equity_usd"]).is_some()) {
         let (mb, mm) = (z(&r["total_margin_balance_usd"]), crate::opt_num(&r["total_maintenance_margin_usd"]));
         return Some(Balance { equity: z(&r["total_equity_usd"]), available: mb - z(&r["total_initial_margin_usd"]), uni_mmr: None,
-            mm_rate: mm.filter(|_| mb > 0.0).map(|m| m / mb), maint_margin: mm, adj_equity: Some(mb) });
+            mm_rate: mm.filter(|_| mb > 0.0).map(|m| m / mb), maint_margin: mm, adj_equity: Some(mb), dexs: vec![] });
     }
     let (mut b, mut mm, mut mb, mut worst) = (Balance::default(), 0.0, 0.0, None::<f64>);
     for r in rows {
