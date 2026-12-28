@@ -490,7 +490,7 @@ impl BookView {
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
         c.spacing_mut().item_spacing.x = 6.0;
         let mut unit = self.quote as usize;
-        if seg_fit(&mut c, &mut unit, &[(0, base), (1, "USDT")]) { self.quote = unit == 1; }
+        if seg_fit(&mut c, &mut unit, &[(0, super::theme::coin_name(base)), (1, "USDT")]) { self.quote = unit == 1; }
         if !self.trades {
             if let Some(mid) = mid {
                 let base_bin = base_step(mid);
