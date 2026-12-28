@@ -539,6 +539,50 @@ fn rows(out: &mut HashMap<String, (f64, f64)>, v: &Value) {
     }
 }
 
+/// The default dex's metaAndAssetCtxs shape, `[{"universe": [..]}, [ctx, ..]]`, holding every live market of the HIP-3 dexes.
+/// Weight 20 per dex with a live market (3 of 10 on 2026-12-28), plus 20 an hour for the dex list.
+pub async fn hip3_ctxs() -> anyhow::Result<Value> {
+    static DEXS: tokio::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = tokio::sync::Mutex::const_new(None);
+    let mut g = DEXS.lock().await;
+    let dexs = match g.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(3600)) {
+        Some((_, d)) => d.clone(),
+        None => {
+            let d = live_dexs(&ws::post_json(INFO, &json!({"type": "allPerpMetas"})).await?);
+            *g = Some((std::time::Instant::now(), d.clone()));
+            d
+        }
+    };
+    drop(g);
+    let mut parts = vec![];
+    for d in dexs { parts.push(ws::post_json(INFO, &json!({"type": "metaAndAssetCtxs", "dex": d})).await?) }
+    Ok(join_ctxs(&parts))
+}
+
+/// HIP-3 dexes with a live market, from allPerpMetas: the default dex comes first, the others are named only by
+/// their coins' prefix.
+fn live_dexs(metas: &Value) -> Vec<String> {
+    metas.as_array().into_iter().flatten().filter_map(|m| m["universe"].as_array()?.iter().find(|u| u["isDelisted"] != true)?["name"].as_str()?.split_once(':'))
+        .map(|(d, _)| d.to_string()).collect()
+}
+
+fn join_ctxs(parts: &[Value]) -> Value {
+    let (names, ctxs): (Vec<&Value>, Vec<&Value>) = parts.iter()
+        .flat_map(|v| v[0]["universe"].as_array().into_iter().flatten().zip(v[1].as_array().into_iter().flatten()))
+        .filter(|(u, _)| u["isDelisted"] != true).unzip();
+    json!([{"universe": names}, ctxs])
+}
+
+#[cfg(test)]
+#[test]
+fn hip3_dexs_joined() {
+    let metas = json!([{"universe": [{"name": "BTC"}]}, {"universe": [{"name": "xyz:OLD", "isDelisted": true}, {"name": "xyz:SP500"}]},
+        {"universe": [{"name": "flx:TSLA", "isDelisted": true}]}, {"universe": []}, {"universe": [{"name": "io:OAI"}]}]);
+    assert_eq!(live_dexs(&metas), ["xyz", "io"]);
+    // a meta one market ahead of its ctxs must not shift the next dex's rows
+    let v = join_ctxs(&[json!([{"universe": [{"name": "xyz:A"}, {"name": "xyz:OLD", "isDelisted": true}, {"name": "xyz:NEW"}]}, [{"markPx": "1"}, {"markPx": "9"}]]), json!([{"universe": [{"name": "io:B"}]}, [{"markPx": "2"}]])]);
+    assert_eq!(v, json!([{"universe": [{"name": "xyz:A"}, {"name": "io:B"}]}, [{"markPx": "1"}, {"markPx": "2"}]]));
+}
+
 #[cfg(test)]
 #[test]
 fn turnover_rows_by_coin() {

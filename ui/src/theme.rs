@@ -241,6 +241,7 @@ pub fn preload_coins(ctx: &egui::Context, syms: impl IntoIterator<Item = String>
     let mut g = COINS.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     for s in syms {
+        let s = s.rsplit(':').next().unwrap_or(&s).to_string();
         if m.contains_key(&s) { continue; }
         m.insert(s.clone(), Coin::Queued);
         let _ = coin_fetcher().send((s, ctx.clone(), false));
@@ -249,6 +250,7 @@ pub fn preload_coins(ctx: &egui::Context, syms: impl IntoIterator<Item = String>
 
 /// Paint a coin logo (base asset, e.g. "BTC") as a circle; a lettered disc until/unless it loads.
 pub fn coin_icon(ui: &egui::Ui, sym: &str, rect: Rect) {
+    let sym = sym.rsplit(':').next().unwrap_or(sym);
     let tex = {
         let mut g = COINS.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
